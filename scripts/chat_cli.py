@@ -6,7 +6,7 @@ Local chat REPL for the bot (no WhatsApp). Run from the project root:
 Env: GEMINI_API_KEY (needed for AI paths). Everything else is optional: the DB is a local
 sqlite file (local_chat.db); a non-sqlite DATABASE_URL is ignored so production is never touched.
 Redis is optional (falls back to in-memory); WhatsApp sending is not used.
-Commands: !btn <id> simulates a button press, !quit exits.
+Commands: !btn <id> / !list <row_id> simulate a button press / list selection, !quit exits.
 """
 import os
 import sys
@@ -36,6 +36,11 @@ def show(reply):
     print(reply.get("text", ""))
     for b in reply.get("buttons") or []:
         print(f"[{b['id']}] {b['title']}")
+    lst = reply.get("list")
+    if lst:
+        print(f"-- list: {lst['button']} --")
+        for r in lst["rows"]:
+            print(f"[{r['id']}] {r['title']}" + (f" - {r['description']}" if r.get("description") else ""))
 
 
 def main():
@@ -57,8 +62,8 @@ def main():
                 continue
             if line == "!quit":
                 break
-            if line.startswith("!btn "):
-                show(handle_button_click(user.id, line[5:].strip()))
+            if line.startswith("!btn ") or line.startswith("!list "):
+                show(handle_button_click(user.id, line.split(" ", 1)[1].strip()))
             else:
                 show(handle_user_input(user, text=line))
 

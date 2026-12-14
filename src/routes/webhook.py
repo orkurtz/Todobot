@@ -348,24 +348,29 @@ def process_button_message(message, user, whatsapp_service):
     try:
         button_payload = message.get('button', {}).get('payload', '')
         response = handle_button_click(user.id, button_payload)
-        
-        if response:
-            whatsapp_service.send_message(user.phone_number, response)
+        _send_response(whatsapp_service, user, response)
             
     except Exception as e:
         print(f"❌ Error processing button message: {e}")
+
+def _send_response(whatsapp_service, user, response):
+    """handle_button_click returns a str or a Reply dict"""
+    if not response:
+        return
+    if isinstance(response, dict):
+        whatsapp_service.send_reply(user.phone_number, response)
+    else:
+        whatsapp_service.send_message(user.phone_number, response)
 
 def process_interactive_message(message, user, whatsapp_service):
     """Process interactive message (button reply)"""
     try:
         interactive_data = message.get('interactive', {})
-        button_reply = interactive_data.get('button_reply', {})
-        button_id = button_reply.get('id', '')
+        reply_obj = interactive_data.get('button_reply') or interactive_data.get('list_reply') or {}
+        button_id = reply_obj.get('id', '')
         
         response = handle_button_click(user.id, button_id)
-        
-        if response:
-            whatsapp_service.send_message(user.phone_number, response)
+        _send_response(whatsapp_service, user, response)
             
     except Exception as e:
         print(f"❌ Error processing interactive message: {e}")
@@ -1066,7 +1071,10 @@ def handle_toggle_hashtag_command(user_id, text_lower):
         return "❌ שגיאה בעדכון ההגדרות. נסה שוב."
 
 def handle_button_click(user_id, button_id):
-    """Handle button click"""
+    """Handle button click. Returns a str, a Reply dict, or None"""
+    from ..services.agent_service import INTERACTIVE_PREFIXES, handle_interactive
+    if button_id.startswith(INTERACTIVE_PREFIXES):
+        return handle_interactive(user_id, button_id)
     if button_id == 'help':
         return handle_basic_commands(user_id, 'help')
     elif button_id == 'tasks':

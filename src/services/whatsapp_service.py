@@ -169,10 +169,49 @@ class WhatsAppService:
             print(f"❌ Template fallback FAILED for wamid={wamid} (user {record['user_id']}): {result.get('error')}")
 
     def send_reply(self, to: str, reply: dict) -> Dict[str, Any]:
-        """Send a Reply dict ({"text", "buttons"?}) - text + buttons only for now"""
+        """Send a Reply dict ({"text", "buttons"?, "list"?})"""
+        if reply.get("list"):
+            lst = reply["list"]
+            return self.send_list(to, reply["text"], lst["button"], lst["rows"])
         if reply.get("buttons"):
             return self.send_interactive_message(to, reply["text"], reply["buttons"])
         return self.send_message(to, reply["text"])
+
+    def send_list(self, to: str, body: str, button_label: str, rows: List[Dict]) -> Dict[str, Any]:
+        """Send an interactive list message (one section; Graph limits: button 20, title 24, description 72, 10 rows)"""
+        allowed, error_msg = self.rate_limiter.is_allowed()
+        if not allowed:
+            return {"success": False, "error": f"Rate limit exceeded: {error_msg}"}
+        available, status_msg = self.circuit_breaker.is_available()
+        if not available:
+            return {"success": False, "error": f"Service unavailable: {status_msg}"}
+        if not rows:
+            return self.send_message(to, body)
+
+        section_rows = []
+        for r in rows[:10]:
+            row = {"id": str(r["id"])[:200], "title": str(r["title"])[:24]}
+            if r.get("description"):
+                row["description"] = str(r["description"])[:72]
+            section_rows.append(row)
+        payload = {
+            "messaging_product": "whatsapp",
+            "to": to,
+            "type": "interactive",
+            "interactive": {
+                "type": "list",
+                "body": {"text": body[:1024]},
+                "action": {"button": button_label[:20], "sections": [{"title": "אפשרויות", "rows": section_rows}]}
+            }
+        }
+        try:
+            response = self._make_api_call_with_retry(payload)
+            self.circuit_breaker.record_success()
+            return {"success": True, "response": response}
+        except Exception as e:
+            print(f"❌ WhatsApp list message error: {e}")
+            self.circuit_breaker.record_failure(e)
+            return self.send_message(to, body)
 
     def send_interactive_message(self, to: str, text: str, buttons: List[Dict] = None) -> Dict[str, Any]:
         """Send an interactive message with buttons"""

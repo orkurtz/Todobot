@@ -77,6 +77,7 @@ _Modified: `src/services/agent_service.py` (new), `src/routes/webhook.py`, `src/
 - [x] Add `last_inbound_at` usage (use `User.last_active`) and `WhatsAppService.send_proactive(user, text, template_name, params)`: free-form if inside 24h, otherwise the template.
   - Changed 2026-12-14: always try free-form first; template only on 131047.
   - Changed 2026-12-14: 131047 arrives via status webhook (prod logs: 1,044 failed vs 59 delivered in 30 days) → template fallback triggered from status webhook.
+- Decided 2026-12-14 (owner): templates are OPTIONAL, deferred to a later version. Not submitted to Meta; `WA_TEMPLATES_ENABLED` stays false (code path is dormant). No Redis service either (cost) — in-memory fallback is the accepted runtime store.
 - [x] Draft 3 Utility templates (Hebrew) in `whatsapp-templates.md` (owner must submit in WhatsApp Manager): `task_reminder` ("⏰ תזכורת: {{1}}"), `daily_summary` ("☀️ הסיכום היומי שלך מוכן: {{1}} משימות להיום. ענה להודעה כדי לראות"), `weekly_review` ("📊 הסקירה השבועית מוכנה. ענה כדי לראות").
 - [x] Switch scheduler sends (reminders, daily summary, 3×/day reminder) to `send_proactive`.
 
@@ -85,45 +86,48 @@ _Modified: `src/services/agent_service.py` (new), `src/routes/webhook.py`, `src/
 # Phase 1 — Agent with tools (Level 1)
 
 ## Task 1.1: Agent loop
-- [ ] In `agent_service.py`: build system prompt (persona, policy scope, Israel time now, user settings, working set) + last 10 messages + user input; call `GEMINI_AGENT_MODEL` with tool declarations; execute tool calls (parallel calls allowed); feed results back; stop on final text or after 6 rounds.
-- [ ] System prompt (Hebrew output, English instructions) states: scope is tasks/time/schedule/reminders/habits; off-scope → one-line friendly refusal + example of what the bot can do; never invent task ids — use `find_tasks`; ask when ambiguous; confirm destructive actions via tools.
-- [ ] Prompt caching: keep system prompt + tool declarations as a stable prefix.
-- [ ] `AGENT_MODE` env: `off` (old pipeline), `admins` (agent only for `ADMIN_PHONE_NUMBERS`), `all`.
+- [x] In `agent_service.py`: build system prompt (persona, policy scope, Israel time now, user settings, working set) + last 10 messages + user input; call `GEMINI_AGENT_MODEL` with tool declarations; execute tool calls (parallel calls allowed); feed results back; stop on final text or after 6 rounds.
+- [x] System prompt (Hebrew output, English instructions) states: scope is tasks/time/schedule/reminders/habits; off-scope → one-line friendly refusal + example of what the bot can do; never invent task ids — use `find_tasks`; ask when ambiguous; confirm destructive actions via tools.
+- [x] Prompt caching: keep system prompt + tool declarations as a stable prefix.
+- [x] `AGENT_MODE` env: `off` (old pipeline), `admins` (agent only for `ADMIN_PHONE_NUMBERS`), `all`.
 
 ## Task 1.2: Task & calendar tools (`src/services/agent_tools.py`)
 Each tool: declaration (name, Hebrew-agnostic English description, JSON schema) + a function calling existing services and returning compact JSON (`ok`, data, short message). Dates in/out as ISO in Israel time.
-- [ ] `find_tasks(query, status?)` → up to 5 candidates with id, description, due, match score (RapidFuzz hybrid).
-- [ ] `list_tasks(filter: today|overdue|upcoming|no_date|all|completed, limit?)`
-- [ ] `create_task(description, due?, reminder_minutes_before?)`
-- [ ] `create_recurring_task(description, pattern, interval?, days_of_week?, day_of_month?, time, end_date?)`
-- [ ] `update_task(task_id, description?, due?)` (covers reschedule)
-- [ ] `complete_task(task_id)` (recurring instance aware)
-- [ ] `delete_task(task_id)` → needs confirmation
-- [ ] `bulk_reschedule(filter: overdue|no_date, target: next_hour|ISO)` → needs confirmation; wraps the two existing bulk methods
-- [ ] `stop_recurring(pattern_id, delete_instances?)` → needs confirmation; `update_recurring(pattern_id, …)`
-- [ ] `get_schedule(from, to)` → tasks + calendar events merged
-- [ ] `find_free_slots(date, min_minutes, work_hours_only?)` → from `fetch_events` + timed tasks
-- [ ] `get_stats()`
-- [ ] Unit tests per tool against SQLite with a fake calendar service.
+- [x] `find_tasks(query, status?)` → up to 5 candidates with id, description, due, match score (RapidFuzz hybrid).
+- [x] `list_tasks(filter: today|overdue|upcoming|no_date|all|completed, limit?)`
+- [x] `create_task(description, due?, reminder_minutes_before?)`
+- [x] `create_recurring_task(description, pattern, interval?, days_of_week?, day_of_month?, time, end_date?)`
+- [x] `update_task(task_id, description?, due?)` (covers reschedule)
+- [x] `complete_task(task_id)` (recurring instance aware)
+- [x] `delete_task(task_id)` → needs confirmation
+- [x] `bulk_reschedule(filter: overdue|no_date, target: next_hour|ISO)` → needs confirmation; wraps the two existing bulk methods
+  - Note 2026-12-14: only target next_hour is supported (existing methods); ISO target returns ok:false.
+- [x] `stop_recurring(pattern_id, delete_instances?)` → needs confirmation; `update_recurring(pattern_id, …)`
+- [x] `get_schedule(from, to)` → tasks + calendar events merged
+- [x] `find_free_slots(date, min_minutes, work_hours_only?)` → from `fetch_events` + timed tasks
+- [x] `get_stats()`
+- [x] Unit tests per tool against SQLite with a fake calendar service.
 
 ## Task 1.3: Confirmation flow
-- [ ] Tools marked "needs confirmation" do not execute; they store `{user_id, tool, args}` under a pending id (Redis, in-memory fallback, TTL 15 min) and return `needs_confirmation` with a Hebrew summary.
-- [ ] Agent turn ends with buttons `✅ אישור` (`confirm:<id>`) / `❌ ביטול` (`cancel:<id>`).
-- [ ] `handle_button_click` executes or discards the stored action directly (no model call) and replies with the result. Expired id → "הבקשה פגה, שלח שוב".
+- [x] Tools marked "needs confirmation" do not execute; they store `{user_id, tool, args}` under a pending id (Redis, in-memory fallback, TTL 15 min) and return `needs_confirmation` with a Hebrew summary.
+- [x] Agent turn ends with buttons `✅ אישור` (`confirm:<id>`) / `❌ ביטול` (`cancel:<id>`).
+- [x] `handle_button_click` executes or discards the stored action directly (no model call) and replies with the result. Expired id → "הבקשה פגה, שלח שוב".
 
 ## Task 1.4: Clarification with list messages
-- [ ] UI tool `ask_user_choice(question, options[{id, title, description?}])` → ends the turn with a WhatsApp **list message** (≤ 10 rows, row title ≤ 24 chars). Option ids are stored like pending actions.
-- [ ] `WhatsAppService.send_list(to, body, button_label, rows)`; `process_interactive_message` routes `list_reply` back into `handle_user_input` as `"[בחירה] <title>"` + the stored context, so the agent continues the original request.
+- [x] UI tool `ask_user_choice(question, options[{id, title, description?}])` → ends the turn with a WhatsApp **list message** (≤ 10 rows, row title ≤ 24 chars). Option ids are stored like pending actions.
+- [x] `WhatsAppService.send_list(to, body, button_label, rows)`; `process_interactive_message` routes `list_reply` back into `handle_user_input` as `"[בחירה] <title>"` + the stored context, so the agent continues the original request.
 
 ## Task 1.5: Conversation context / working set
-- [ ] After each turn store the task ids touched or listed (max 10, Redis TTL 2h) and inject them in the next system prompt as "recently discussed tasks".
-- [ ] Number-based references ("משימה 3") keep working: the last listed order is part of the working set.
+- [x] After each turn store the task ids touched or listed (max 10, Redis TTL 2h) and inject them in the next system prompt as "recently discussed tasks".
+- [x] Number-based references ("משימה 3") keep working: the last listed order is part of the working set.
 
 ## Task 1.6: Voice through the agent
-- [ ] Voice: one multimodal call with the audio inline and the same tools (per `api/multimodal-voice`). On failure, show transcript + "מה תרצה לעשות עם זה?".
+- [x] Voice: one multimodal call with the audio inline and the same tools (per `api/multimodal-voice`). On failure, show transcript + "מה תרצה לעשות עם זה?".
 
 ## Task 1.7: Help menu as list message
-- [ ] `עזרה` returns a list message grouped by sections (משימות / יומן / חוזרות / הגדרות) whose rows send an example to the agent.
+- [x] `עזרה` returns a list message grouped by sections (משימות / יומן / חוזרות / הגדרות) whose rows send an example to the agent.
+
+- Note 2026-12-14: tools store Task.reminder_date but the scheduler does not read it yet → wire it in Task 2.5.
 
 ## Task 1.8: Rollout & cleanup
 - [ ] Deploy with `AGENT_MODE=admins`; owner tests for ≥ 3 days using the checklist in TESTING_GUIDE.md (add an "Agent" section).

@@ -1,13 +1,20 @@
 """
 Agent core: turns a user's input (text or audio) into a Reply dict.
 
-Reply = {"text": str, "buttons": optional list[{"id", "title"}]}
-(list / flow keys are reserved for later tasks.)
+Reply = {"text": str, "buttons"?: [{"id", "title"}], "list"?: {"button": str, "rows": [{"id", "title", "description"?}]}}
+(flow key is reserved for a later task.)
 
 No WhatsApp concerns here: the caller (webhook) sends the Reply.
 """
+import os
+import re
+import secrets
 import traceback
+from datetime import datetime
 
+import pytz
+
+from . import state_store
 from ..utils.validation import InputValidator
 
 TEXT_ERROR = "משהו השתבש בעיבוד ההודעה שלך. אנא נסה שוב, ואם הבעיה חוזרת — כתוב *עזרה* לרשימת הפקודות."
@@ -31,12 +38,29 @@ def _handle_text(user, text_body, whatsapp_message_id):
         if not sanitized_text:
             return {"text": "⚠️ ההודעה שלך מכילה תוכן לא חוקי. אנא שלח הודעה אחרת."}
 
+        use_agent = agent_applies(user)
+
+        # Help as a list message for agent users
+        if use_agent and _is_help_command(sanitized_text):
+            reply = help_reply()
+            save_message(user.id, 'text', sanitized_text, reply["text"])
+            return reply
+
         # Check for basic commands first
         command_response = handle_basic_commands(user.id, sanitized_text)
         if command_response:
             reply = {"text": command_response}
             save_message(user.id, 'text', sanitized_text, command_response)
             return reply
+
+        if use_agent:
+            try:
+                reply = _run_agent(user, text=sanitized_text, wamid=whatsapp_message_id)
+                if reply:
+                    return reply
+            except Exception as e:
+                print(f"❌ Agent failed, falling back to old pipeline: {e}")
+                traceback.print_exc()
 
         # Step 1: Parse first to detect intent
         parsed_tasks = ai_service.parse_tasks(sanitized_text, user_id=user.id)
@@ -136,6 +160,15 @@ def _handle_audio(user, audio_data, mime_type, whatsapp_message_id):
         from ..app import ai_service, task_service
         from ..routes.webhook import save_message
 
+        if agent_applies(user):
+            try:
+                reply = _run_agent(user, audio=(audio_data, mime_type), wamid=whatsapp_message_id)
+                if reply:
+                    return reply
+            except Exception as e:
+                print(f"❌ Agent voice failed, falling back to voice pipeline: {e}")
+                traceback.print_exc()
+
         # Process with Gemini (transcribe + extract tasks in one call)
         parsed_tasks = ai_service.parse_tasks_from_audio(audio_data, mime_type, user_id=user.id)
 
@@ -192,3 +225,303 @@ def _handle_audio(user, audio_data, mime_type, whatsapp_message_id):
         print(f"❌ Error processing voice message: {e}")
         traceback.print_exc()
         return {"text": VOICE_ERROR}
+
+
+# ---------------------------------------------------------------------------
+# Agent mode
+# ---------------------------------------------------------------------------
+MAX_ROUNDS = 6
+PENDING_TTL = 15 * 60
+WORKING_SET_TTL = 2 * 3600
+HISTORY_ROWS = 5  # rows of (user, bot) = 10 turns
+OVER_BUDGET_TEXT = "הגעת למכסת השימוש היומית שלי 🙏 נמשיך מחר. בינתיים אפשר לכתוב *משימות* לרשימה."
+GAVE_UP_TEXT = "לא הצלחתי להשלים, נסה לנסח אחרת"
+EXPIRED_TEXT = "הבקשה פגה, שלח שוב"
+PARTIAL_TEXT = "ביצעתי את הפעולה, אבל משהו השתבש בניסוח התשובה. כתוב *משימות* כדי לבדוק 🙏"
+HELP_COMMANDS = {'help', '/help', 'תפריט', 'עזרה'}
+
+SYSTEM_PROMPT = """You are a personal task assistant living inside WhatsApp. You manage the user's tasks, reminders, time, schedule, Google Calendar and habits through the provided tools.
+
+LANGUAGE AND STYLE
+- Always reply in Hebrew. Short WhatsApp style: a few lines, light emoji, no long explanations, no markdown headers.
+- WhatsApp formatting only: *bold*, _italic_.
+
+SCOPE (strict)
+- You handle ONLY: tasks, reminders, time, schedule, calendar and habits.
+- You are NOT a general chatbot. For anything outside this scope (news, trivia, coding, advice, chit-chat beyond a greeting) reply with ONE friendly Hebrew line saying it is outside what you do, plus one example of what you can do, e.g. "אני מתמחה בניהול משימות ותזכורות - למשל: \\"תזכיר לי מחר ב-9 להתקשר לרופא\\"". Do not answer the off-scope question.
+
+RULES
+- Never invent task ids or pattern ids. Get ids from find_tasks / list_tasks or from the "recently discussed tasks" list below.
+- References like "משימה 3" or "the second one" refer to the numbered "recently discussed tasks" list below (that numbering is what the user last saw). If there is no such list, call list_tasks first.
+- If a request is ambiguous (several matching tasks, unclear target) call ask_user_choice with up to 10 options instead of guessing. Do not ask free-text questions when a choice list works.
+- Destructive tools (delete_task, bulk_reschedule, stop_recurring) ask the user to confirm automatically; just call them with the right arguments.
+- Dates and times are Israel time. Resolve relative dates ("מחר", "ביום ראשון") from the current time given below. Prefer acting over asking when the request is clear; if no time is given for a task, create it without a due date.
+- After using tools, summarize the outcome in one or two short lines. Do not repeat raw data the tool already formatted unless the user asked for a list.
+- If the user sent a voice message, understand it and act on it exactly like a text message.
+
+CONTEXT (changes every message)
+"""
+
+
+def _norm_phone(p) -> str:
+    return re.sub(r'\D', '', str(p or ''))
+
+
+def agent_applies(user) -> bool:
+    mode = os.getenv('AGENT_MODE', 'admins').strip().lower()
+    if mode == 'all':
+        return True
+    if mode != 'admins':
+        return False
+    try:
+        from ..config.settings import Config
+        admins = {_norm_phone(a) for a in Config.ADMIN_PHONE_NUMBERS}
+        return _norm_phone(user.phone_number) in admins
+    except Exception:
+        return False
+
+
+def _tools():
+    from . import agent_tools
+    return agent_tools
+
+
+def _is_help_command(text) -> bool:
+    from ..routes.webhook import _normalize_command_text
+    return _normalize_command_text(text) in HELP_COMMANDS
+
+
+# --- help list --------------------------------------------------------------
+HELP_ROWS = [
+    ("📝 יצירת משימה", "להתקשר לאמא מחר ב-15:00"),
+    ("✅ סימון כבוצע", "סיימתי לקנות חלב"),
+    ("⏰ דחיית משימה", "דחה את הפגישה למחר ב-10"),
+    ("📋 מה יש לי היום", "מה יש לי היום?"),
+    ("📅 היומן שלי", "מה יש לי ביומן מחר?"),
+    ("🕐 זמן פנוי", "מתי אני פנוי מחר לשעה?"),
+    ("🔄 משימה חוזרת", "תזכיר לי כל יום ב-9 לקחת ויטמינים"),
+    ("🔁 ניהול חוזרות", "הצג את המשימות החוזרות שלי"),
+    ("⚠️ משימות באיחור", "דחה את כל המשימות שעברו"),
+    ("📊 סטטיסטיקה", "סטטיסטיקה"),
+]
+
+
+def help_reply() -> dict:
+    return {
+        "text": "🤖 *מה אתה רוצה לעשות?*\nבחר דוגמה מהרשימה, או פשוט כתוב לי חופשי (גם בהקלטה 🎤).",
+        "list": {"button": "פתח תפריט", "rows": [
+            {"id": f"help:{i}", "title": t, "description": ex} for i, (t, ex) in enumerate(HELP_ROWS)]},
+    }
+
+
+# --- working set -------------------------------------------------------------
+def _ws_key(user_id):
+    return f"agent:ws:{user_id}"
+
+
+def _update_working_set(user_id, new_ids):
+    ordered = []
+    for ids in new_ids:  # each element is one tool result's list; the latest list wins ordering
+        ids = [i for i in ids if isinstance(i, int)]
+        ordered = ids + [x for x in ordered if x not in ids]
+    if not ordered:
+        return
+    old = state_store.get(_ws_key(user_id)) or []
+    merged = (ordered + [x for x in old if x not in ordered])[:10]
+    state_store.put(_ws_key(user_id), merged, WORKING_SET_TTL)
+
+
+def _working_set_text(user_id) -> str:
+    ids = state_store.get(_ws_key(user_id)) or []
+    if not ids:
+        return "Recently discussed tasks: none"
+    from ..models.database import Task
+    rows = {t.id: t for t in Task.query.filter(Task.id.in_(ids), Task.user_id == user_id).all()}
+    lines = []
+    il = pytz.timezone('Asia/Jerusalem')
+    for n, tid in enumerate(ids, 1):  # keep the user's numbering even if a task was deleted
+        t = rows.get(tid)
+        if not t:
+            continue
+        due = t.due_date.replace(tzinfo=pytz.utc).astimezone(il).strftime('%Y-%m-%d %H:%M') if t.due_date else 'no date'
+        lines.append(f"{n}) #{tid} {t.description[:80]} (due {due} Israel time)")
+    return "Recently discussed tasks (numbered as last shown to the user):\n" + "\n".join(lines) if lines \
+        else "Recently discussed tasks: none"
+
+
+def _build_system_prompt(user) -> str:
+    now = datetime.now(pytz.timezone('Asia/Jerusalem'))
+    calendar = "connected" if getattr(user, 'google_calendar_enabled', False) else "NOT connected (calendar tools unavailable; suggest writing 'חבר יומן')"
+    return (SYSTEM_PROMPT
+            + f"Current Israel time: {now.strftime('%Y-%m-%d %H:%M')} ({now.strftime('%A')})\n"
+            + f"Google Calendar: {calendar}\n"
+            + _working_set_text(user.id))
+
+
+# --- history -----------------------------------------------------------------
+def _history_contents(user_id):
+    from google.genai import types
+    from ..models.database import Message
+    rows = (Message.query.filter_by(user_id=user_id).order_by(Message.id.desc()).limit(HISTORY_ROWS).all())
+    contents = []
+    for m in reversed(rows):
+        try:
+            u, a = m.content, m.ai_response
+        except Exception:
+            continue
+        if u:
+            contents.append(types.Content(role="user", parts=[types.Part.from_text(text=u)]))
+        if a:
+            contents.append(types.Content(role="model", parts=[types.Part.from_text(text=a)]))
+    return contents
+
+
+# --- the loop ----------------------------------------------------------------
+def _run_agent(user, text=None, audio=None, wamid=None):
+    """Run the tool loop. Raises on model/SDK errors so the caller can fall back."""
+    from google.genai import types
+    from ..app import ai_service
+    from ..routes.webhook import save_message
+
+    tools = _tools()
+    msg_type = 'audio' if audio else 'text'
+    saved_text = text if text is not None else "🎤 (הודעה קולית)"
+
+    if ai_service.is_over_budget(user.id):
+        reply = {"text": OVER_BUDGET_TEXT}
+        save_message(user.id, msg_type, saved_text, reply["text"], None, wamid)
+        return reply
+
+    contents = _history_contents(user.id)
+    if audio:
+        data, mime = audio
+        parts = [types.Part.from_bytes(data=data, mime_type=(mime or "audio/ogg").split(';')[0].strip()),
+                 types.Part.from_text(text="The user sent a voice message. Understand it and act on it.")]
+    else:
+        parts = [types.Part.from_text(text=text)]
+    contents.append(types.Content(role="user", parts=parts))
+
+    config = types.GenerateContentConfig(
+        system_instruction=_build_system_prompt(user),
+        tools=[types.Tool(function_declarations=tools.TOOL_DECLARATIONS)],
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+    )
+
+    reply = None
+    seen_ids = []
+    acted = False  # once a tool ran, never let the caller fall back to the old pipeline (would act twice)
+    for _ in range(MAX_ROUNDS):
+        try:
+            response = ai_service.client.models.generate_content(
+                model=ai_service.agent_model, contents=contents, config=config)
+        except Exception as e:
+            if not acted:
+                raise
+            print(f"❌ Agent model call failed after tools ran: {e}")
+            reply = {"text": PARTIAL_TEXT}
+            break
+        ai_service._log_usage(response, user.id, ai_service.agent_model)
+
+        calls = response.function_calls
+        if not calls:
+            final = (getattr(response, 'text', None) or "").strip()
+            reply = {"text": final or GAVE_UP_TEXT}
+            break
+
+        contents.append(response.candidates[0].content)  # as-is: keeps thought signatures
+        result_parts = []
+        for call in calls:
+            args = dict(call.args or {})
+            if call.name == "ask_user_choice":
+                reply = _choice_reply(user.id, text or saved_text, args)
+                break
+            if call.name in tools.CONFIRM_TOOLS:
+                pid = secrets.token_hex(4)
+                state_store.put(f"agent:pending:{pid}", {"user_id": user.id, "tool": call.name, "args": args}, PENDING_TTL)
+                reply = {"text": tools.describe_action(call.name, args, user),
+                         "buttons": [{"id": f"confirm:{pid}", "title": "✅ אישור"},
+                                     {"id": f"cancel:{pid}", "title": "❌ ביטול"}]}
+                break
+            result = tools.execute_tool(user, call.name, args)
+            acted = True
+            if isinstance(result, dict) and result.get("task_ids"):
+                seen_ids.append(list(result["task_ids"]))
+            result_parts.append(types.Part.from_function_response(name=call.name, response=result))
+        if reply:
+            break
+        contents.append(types.Content(role="user", parts=result_parts))
+    else:
+        reply = {"text": GAVE_UP_TEXT}
+
+    _update_working_set(user.id, seen_ids)
+    save_message(user.id, msg_type, saved_text, reply["text"], None, wamid)
+    return reply
+
+
+def _choice_reply(user_id, original, args) -> dict:
+    options = [o for o in (args.get("options") or []) if isinstance(o, dict) and o.get("id") is not None][:10]
+    question = str(args.get("question") or "למה התכוונת?")
+    if not options:
+        return {"text": question}
+    cid = secrets.token_hex(4)
+    state_store.put(f"agent:choice:{cid}", {"user_id": user_id, "original": original,
+                                            "question": question, "options": options}, PENDING_TTL)
+    rows = []
+    for o in options:
+        row = {"id": f"choice:{cid}:{o['id']}", "title": str(o.get("title", o["id"]))[:24]}
+        if o.get("description"):
+            row["description"] = str(o["description"])[:72]
+        rows.append(row)
+    return {"text": question, "list": {"button": "בחר", "rows": rows}}
+
+
+# --- interactive routing (called from webhook.handle_button_click) -----------
+INTERACTIVE_PREFIXES = ("confirm:", "cancel:", "choice:", "help:")
+
+
+def _result_text(result) -> str:
+    if not isinstance(result, dict) or not result.get("ok"):
+        # tool errors are short English strings; show only the Hebrew detail/message if present
+        err = (result.get("detail") or result.get("message")) if isinstance(result, dict) else None
+        return f"❌ {err or 'הפעולה נכשלה, נסה שוב'}"
+    info = result.get("message") or result.get("summary") or ""
+    return f"✅ בוצע{(' - ' + str(info)) if info else ''}"
+
+
+def handle_interactive(user_id, button_id):
+    """Route confirm:/cancel:/choice:/help: ids. Returns a reply dict (or None)."""
+    kind, _, rest = button_id.partition(":")
+    if kind == "cancel":
+        pending = state_store.get(f"agent:pending:{rest}")
+        if pending and pending.get("user_id") == user_id:
+            state_store.delete(f"agent:pending:{rest}")
+        return {"text": "בוטל 👍"}
+    if kind == "confirm":
+        key = f"agent:pending:{rest}"
+        pending = state_store.get(key)
+        if not pending or pending.get("user_id") != user_id:
+            return {"text": EXPIRED_TEXT}
+        state_store.delete(key)  # delete first: a double tap must not execute twice
+        from ..models.database import User
+        user = User.query.get(user_id)
+        result = _tools().execute_tool(user, pending["tool"], pending["args"])
+        if isinstance(result, dict) and result.get("task_ids"):
+            _update_working_set(user_id, [list(result["task_ids"])])
+        return {"text": _result_text(result)}
+    if kind == "choice":
+        cid, _, opt = rest.partition(":")
+        stored = state_store.get(f"agent:choice:{cid}")
+        if not stored or stored.get("user_id") != user_id:
+            return {"text": EXPIRED_TEXT}
+        title = next((o.get("title", opt) for o in stored["options"] if str(o.get("id")) == opt), opt)
+        from ..models.database import User
+        return handle_user_input(User.query.get(user_id),
+                                 text=f"{stored['original']}\n[בחירה] {title} (id={opt})")
+    if kind == "help":
+        try:
+            example = HELP_ROWS[int(rest)][1]
+        except (ValueError, IndexError):
+            return None
+        from ..models.database import User
+        return handle_user_input(User.query.get(user_id), text=example)
+    return None
