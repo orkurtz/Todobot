@@ -177,3 +177,13 @@ def test_state_store_expiry(monkeypatch):
     t = time.time()
     monkeypatch.setattr(time, "time", lambda: t + 11)
     assert state_store.get("k") is None
+
+
+def test_agent_applies_reads_admin_env(monkeypatch):
+    from types import SimpleNamespace
+    from src.services import agent_service
+    monkeypatch.setenv('AGENT_MODE', 'admins')
+    monkeypatch.setenv('ADMIN_PHONE_NUMBERS', '["+972500000001", "972500000002"]')
+    assert agent_service.agent_applies(SimpleNamespace(phone_number='972500000001'))
+    assert agent_service.agent_applies(SimpleNamespace(phone_number='+972500000002'))
+    assert not agent_service.agent_applies(SimpleNamespace(phone_number='972500000003'))

@@ -274,8 +274,14 @@ def agent_applies(user) -> bool:
     if mode != 'admins':
         return False
     try:
-        from ..config.settings import Config
-        admins = {_norm_phone(a) for a in Config.ADMIN_PHONE_NUMBERS}
+        # Env var (JSON list or comma-separated) wins; Config.ADMIN_PHONE_NUMBERS is a hardcoded default.
+        raw = os.getenv('ADMIN_PHONE_NUMBERS')
+        if raw:
+            admins = {_norm_phone(a) for a in re.split(r'[,\s]+', raw)}
+        else:
+            from ..config.settings import Config
+            admins = {_norm_phone(a) for a in Config.ADMIN_PHONE_NUMBERS}
+        admins.discard('')
         return _norm_phone(user.phone_number) in admins
     except Exception:
         return False
