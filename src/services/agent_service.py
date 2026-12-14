@@ -233,7 +233,7 @@ def _handle_audio(user, audio_data, mime_type, whatsapp_message_id):
 MAX_ROUNDS = 6
 PENDING_TTL = 15 * 60
 WORKING_SET_TTL = 2 * 3600
-AGENT_TIMEOUT_MS = 25000
+AGENT_TIMEOUT_MS = 20000
 HISTORY_ROWS = 5  # rows of (user, bot) = 10 turns
 OVER_BUDGET_TEXT = "הגעת למכסת השימוש היומית שלי 🙏 נמשיך מחר. בינתיים אפשר לכתוב *משימות* לרשימה."
 GAVE_UP_TEXT = "לא הצלחתי להשלים, נסה לנסח אחרת"
@@ -412,9 +412,10 @@ def _run_agent(user, text=None, audio=None, wamid=None):
         system_instruction=_build_system_prompt(user),
         tools=[types.Tool(function_declarations=tools.TOOL_DECLARATIONS)],
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        # No SDK retry loop (it made a busy model look like a 1-minute hang); we switch model instead.
+        # One quick retry for transient 503/429 (the SDK default loop made a busy model hang ~1 min);
+        # if it still fails we switch to the fast model below.
         http_options=types.HttpOptions(timeout=AGENT_TIMEOUT_MS,
-                                       retry_options=types.HttpRetryOptions(attempts=1)),
+                                       retry_options=types.HttpRetryOptions(attempts=2, initial_delay=1.0, max_delay=2.0)),
     )
 
     reply = None
