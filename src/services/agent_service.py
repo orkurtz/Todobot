@@ -233,6 +233,7 @@ def _handle_audio(user, audio_data, mime_type, whatsapp_message_id):
 MAX_ROUNDS = 6
 PENDING_TTL = 15 * 60
 WORKING_SET_TTL = 2 * 3600
+AGENT_TIMEOUT_MS = 25000
 HISTORY_ROWS = 5  # rows of (user, bot) = 10 turns
 OVER_BUDGET_TEXT = "הגעת למכסת השימוש היומית שלי 🙏 נמשיך מחר. בינתיים אפשר לכתוב *משימות* לרשימה."
 GAVE_UP_TEXT = "לא הצלחתי להשלים, נסה לנסח אחרת"
@@ -411,22 +412,39 @@ def _run_agent(user, text=None, audio=None, wamid=None):
         system_instruction=_build_system_prompt(user),
         tools=[types.Tool(function_declarations=tools.TOOL_DECLARATIONS)],
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        # No SDK retry loop (it made a busy model look like a 1-minute hang); we switch model instead.
+        http_options=types.HttpOptions(timeout=AGENT_TIMEOUT_MS,
+                                       retry_options=types.HttpRetryOptions(attempts=1)),
     )
 
     reply = None
     seen_ids = []
     acted = False  # once a tool ran, never let the caller fall back to the old pipeline (would act twice)
+    model = ai_service.agent_model
     for _ in range(MAX_ROUNDS):
         try:
             response = ai_service.client.models.generate_content(
-                model=ai_service.agent_model, contents=contents, config=config)
+                model=model, contents=contents, config=config)
         except Exception as e:
-            if not acted:
-                raise
-            print(f"❌ Agent model call failed after tools ran: {e}")
-            reply = {"text": PARTIAL_TEXT}
-            break
-        ai_service._log_usage(response, user.id, ai_service.agent_model)
+            if model != ai_service.fast_model:
+                # agent model busy/unavailable -> same turn on the fast model (also supports tools)
+                print(f"⚠️ Agent model {model} failed ({str(e)[:80]}), switching to {ai_service.fast_model}")
+                model = ai_service.fast_model
+                try:
+                    response = ai_service.client.models.generate_content(
+                        model=model, contents=contents, config=config)
+                except Exception as e2:
+                    e = e2
+                    response = None
+            else:
+                response = None
+            if response is None:
+                if not acted:
+                    raise e
+                print(f"❌ Agent model call failed after tools ran: {e}")
+                reply = {"text": PARTIAL_TEXT}
+                break
+        ai_service._log_usage(response, user.id, model)
 
         calls = response.function_calls
         if not calls:

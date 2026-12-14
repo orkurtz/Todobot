@@ -187,3 +187,30 @@ def test_agent_applies_reads_admin_env(monkeypatch):
     assert agent_service.agent_applies(SimpleNamespace(phone_number='972500000001'))
     assert agent_service.agent_applies(SimpleNamespace(phone_number='+972500000002'))
     assert not agent_service.agent_applies(SimpleNamespace(phone_number='972500000003'))
+
+
+def test_agent_switches_to_fast_model_when_busy(monkeypatch):
+    """A 503 on the agent model must retry the same turn on the fast model, not fall back."""
+    import src.services.agent_service as svc
+    from types import SimpleNamespace
+    calls = []
+
+    class Models:
+        def generate_content(self, model, contents, config):
+            calls.append(model)
+            if model == 'agent-m':
+                raise RuntimeError('503 UNAVAILABLE')
+            return SimpleNamespace(function_calls=None, text='שלום', candidates=[], usage_metadata=None)
+
+    ai = SimpleNamespace(client=SimpleNamespace(models=Models()), agent_model='agent-m', fast_model='fast-m',
+                         is_over_budget=lambda uid: False, _log_usage=lambda *a, **k: None)
+    import src.app as app_mod
+    monkeypatch.setattr(app_mod, 'ai_service', ai, raising=False)
+    monkeypatch.setattr(svc, '_history_contents', lambda uid: [])
+    monkeypatch.setattr(svc, '_build_system_prompt', lambda u: 'sys')
+    monkeypatch.setattr(svc, '_tools', lambda: SimpleNamespace(TOOL_DECLARATIONS=[], CONFIRM_TOOLS=set()))
+    import src.routes.webhook as wh
+    monkeypatch.setattr(wh, 'save_message', lambda *a, **k: None)
+    reply = svc._run_agent(SimpleNamespace(id=1), text='היי')
+    assert reply['text'] == 'שלום'
+    assert calls == ['agent-m', 'fast-m']
