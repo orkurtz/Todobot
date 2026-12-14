@@ -271,127 +271,22 @@ def process_incoming_message(message, value):
 def process_text_message(message, user, whatsapp_service, ai_service):
     """Process text message"""
     try:
-        from ..app import task_service
-        text_body = message['text']['body']
-        from_number = user.phone_number
-        
-        # Validate and sanitize input
-        sanitized_text = InputValidator.validate_and_sanitize(user.id, text_body)
-        if not sanitized_text:
-            whatsapp_service.send_message(
-                from_number,
-                "⚠️ ההודעה שלך מכילה תוכן לא חוקי. אנא שלח הודעה אחרת."
-            )
-            return
-        
-        # Check for basic commands first
-        command_response = handle_basic_commands(user.id, sanitized_text)
-        if command_response:
-            whatsapp_service.send_message(from_number, command_response)
-            save_message(user.id, 'text', sanitized_text, command_response)
-            return
-        
-        # Step 1: Parse first to detect intent
-        parsed_tasks = ai_service.parse_tasks(sanitized_text)
-        
-        # Debug: Show what AI parsed
-        print(f"🔥 DEBUG - Parsed {len(parsed_tasks) if parsed_tasks else 0} tasks from text message")
-        if parsed_tasks:
-            for idx, task in enumerate(parsed_tasks):
-                print(f"   Task {idx+1}: action={task.get('action')}, task_id={task.get('task_id')}, description={task.get('description')}, due_date={task.get('due_date')}")
-        
-        # Step 2: Execute parsed tasks (query database FIRST for queries)
-        task_summary = ""
-        has_action = False
-        is_query = False
-        
-        if parsed_tasks:
-            task_summary = task_service.execute_parsed_tasks(user.id, parsed_tasks, sanitized_text)
-            print(f"🔥 DEBUG - Execution result: {task_summary[:200] if task_summary else '(empty)'}")
-            # Check if there's an action (not query)
-            has_action = any(task.get('action') in ['complete', 'delete', 'add', 'update', 'reschedule', 'stop_series', 'complete_series'] for task in parsed_tasks)
-            is_query = any(task.get('action') == 'query' for task in parsed_tasks)
-        
-        # Step 3: Generate AI response WITH query results as context (for queries only)
-        if is_query and task_summary:
-            # Check if query already returned "no tasks" message to avoid duplication
-            is_no_tasks_message = (
-                task_summary.startswith("📋 אין לך משימות") or 
-                task_summary.startswith("📋 אין לך משימות פתוחות")
-            )
-            
-            if is_no_tasks_message:
-                # Query result is sufficient, skip AI to avoid duplicate "no tasks" message
-                ai_response = ""
-                print(f"🔥 DEBUG - Skipping AI response (query already returned 'no tasks')")
-            else:
-                # Query detected - pass database results to AI so it knows what was found
-                ai_response = ai_service.get_response(user.id, sanitized_text, query_results=task_summary)
-                print(f"🔥 DEBUG - Generated AI response with query context")
-        elif not parsed_tasks:
-            # Pure conversation - no tasks detected
-            ai_response = ai_service.get_response(user.id, sanitized_text)
-            print(f"🔥 DEBUG - Generated AI response for pure conversation")
-        else:
-            # Actions (add/complete/etc.) - AI response not needed (we show task_summary only)
-            ai_response = ""
-            print(f"🔥 DEBUG - Skipping AI response for action")
-        
-        # Step 4: Build response intelligently
-        if has_action and task_summary:
-            # For actions (complete/delete/add) - only show execution result
-            full_response = task_summary
-            print(f"🔥 DEBUG - Sending execution result only")
-        elif task_summary:
-            # For queries - combine AI response (now context-aware) with data
-            if ai_response:
-                full_response = f"{ai_response}\n\n{task_summary}"
-            else:
-                # Fallback if AI response failed
-                full_response = task_summary
-            print(f"🔥 DEBUG - Sending AI response + task summary")
-        else:
-            # No task operations - just AI response (pure conversation)
-            if ai_response:
-                full_response = ai_response
-            else:
-                full_response = (
-                    f"לא הצלחתי להבין בדיוק מה לעשות עם:\n\"{sanitized_text}\"\n\n"
-                    "💡 נסה לנסח כך: \"להתקשר לדוד מחר ב-10\"\n"
-                    "או כתוב *עזרה* לדוגמאות נוספות."
-                )
-            print(f"🔥 DEBUG - ⚠️ Sending AI response only (no execution)!")
-        
-        # Add help text footer for responses that are not commands or actions
-        # Add footer if: no parsed tasks (pure conversation) OR parsed tasks but no actions (queries only)
-        if not parsed_tasks or (parsed_tasks and not has_action):
-            # This is either a conversational response or a query (not an action), add help footer
-            full_response += "\n\nלתפריט ועזרה — כתוב *עזרה*"
-        
-        # Send response
-        whatsapp_service.send_message(from_number, full_response)
-        
-        # Save to database
-        save_message(
-            user.id, 
-            'text', 
-            sanitized_text, 
-            full_response, 
-            parsed_tasks,
-            message.get('id')
+        from ..services.agent_service import handle_user_input, TEXT_ERROR
+        reply = handle_user_input(
+            user,
+            text=message['text']['body'],
+            whatsapp_message_id=message.get('id')
         )
-        
+        if reply:
+            whatsapp_service.send_reply(user.phone_number, reply)
     except Exception as e:
         print(f"❌ Error processing text message: {e}")
-        whatsapp_service.send_message(
-            user.phone_number,
-            "משהו השתבש בעיבוד ההודעה שלך. אנא נסה שוב, ואם הבעיה חוזרת — כתוב *עזרה* לרשימת הפקודות."
-        )
+        whatsapp_service.send_message(user.phone_number, TEXT_ERROR)
 
 def process_voice_message(message, user, whatsapp_service, ai_service):
     """Process voice message using Gemini multimodal API"""
     try:
-        from ..app import ai_service, task_service
+        from ..services.agent_service import handle_user_input
         from ..utils.media_handler import media_handler
         
         # Get audio details from message
@@ -430,61 +325,14 @@ def process_voice_message(message, user, whatsapp_service, ai_service):
         
         audio_data, mime_type = media_result
         
-        # Process with Gemini (transcribe + extract tasks in one call)
-        parsed_tasks = ai_service.parse_tasks_from_audio(audio_data, mime_type)
-        
-        if not parsed_tasks:
-            transcription_hint = ""
-            if parsed_tasks is not None:
-                # We got a response but no tasks — show what was heard
-                first_task = (parsed_tasks or [{}])
-                heard_text = first_task[0].get('transcription', '') if first_task else ''
-                if heard_text:
-                    transcription_hint = f"🎤 שמעתי: \"{heard_text}\"\n\n"
-            whatsapp_service.send_message(
-                user.phone_number,
-                f"{transcription_hint}לא זיהיתי משימה בהודעה הקולית.\n\n"
-                "רוצה ליצור משימה? אפשר לנסח כך:\n"
-                "👉 \"להתקשר לדוד מחר ב-10\"\n"
-                "👉 \"לקנות מצרכים היום\"\n\n"
-                "או פשוט כתוב לי בטקסט."
-            )
-            return
-        
-        # Get transcription from first task (Gemini includes it)
-        transcription = parsed_tasks[0].get('transcription', '') if parsed_tasks else ''
-        
-        print(f"🎤 Transcription: {transcription}")
-        print(f"📋 Parsed {len(parsed_tasks)} tasks from voice")
-        
-        # Execute the parsed tasks
-        task_summary = task_service.execute_parsed_tasks(user.id, parsed_tasks, transcription)
-        
-        # Build response with transcription
-        response_parts = []
-        
-        if transcription:
-            response_parts.append(f"🎤 שמעתי: \"{transcription}\"")
-        
-        if task_summary:
-            response_parts.append(task_summary)
-        else:
-            response_parts.append("✅ קיבלתי את ההודעה")
-        
-        full_response = "\n\n".join(response_parts)
-        
-        # Send response
-        whatsapp_service.send_message(user.phone_number, full_response)
-        
-        # Save to database
-        save_message(
-            user.id,
-            'audio',
-            transcription,
-            full_response,
-            parsed_tasks,
-            message.get('id')
+        reply = handle_user_input(
+            user,
+            audio=audio_data,
+            mime_type=mime_type,
+            whatsapp_message_id=message.get('id')
         )
+        if reply:
+            whatsapp_service.send_reply(user.phone_number, reply)
         
     except Exception as e:
         print(f"❌ Error processing voice message: {e}")
@@ -595,6 +443,18 @@ def process_message_status(status):
         message_id = status.get('id')
         
         print(f"📊 Message {message_id} to {recipient_id}: {status_type}")
+        for err in status.get('errors') or []:
+            print(f"⚠️ Status error for {message_id}: code={err.get('code')} title={err.get('title')} details={err.get('details') or err.get('message')}")
+        if status_type == 'failed':
+            codes = []
+            for err in status.get('errors') or []:
+                try:
+                    codes.append(int(err.get('code')))
+                except (TypeError, ValueError):
+                    pass
+            from ..app import whatsapp_service
+            if whatsapp_service and message_id:
+                whatsapp_service.handle_failed_status(message_id, codes)
         
     except Exception as e:
         print(f"❌ Error processing message status: {e}")

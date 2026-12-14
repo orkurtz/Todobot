@@ -64,6 +64,8 @@ def create_app(config_name=None, process_role='web'):
             alert_phone_numbers=app.config.get('ADMIN_PHONE_NUMBERS', ["+972546617043"])
         )
         
+        ai_service.monitoring_service = monitoring_service  # token-budget admin alerts
+
         # Initialize scheduler service (only in worker process role)
         if process_role == 'worker':
             scheduler_service = SchedulerService(

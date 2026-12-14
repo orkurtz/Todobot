@@ -304,7 +304,7 @@ class SchedulerService:
                         if summary_text is None:
                             continue
 
-                        result = self.whatsapp_service.send_message(user.phone_number, summary_text)
+                        result = self.whatsapp_service.send_proactive(user, summary_text, 'daily_summary', [str(Task.query.filter(Task.user_id == user.id, Task.status == 'pending', Task.is_recurring == False, Task.due_date >= datetime.now(self.israel_tz).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(pytz.UTC).replace(tzinfo=None), Task.due_date < (datetime.now(self.israel_tz).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).astimezone(pytz.UTC).replace(tzinfo=None)).count())])
                         
                         if result.get("success"):
                             print(f"✅ Sent daily summary to user {user.id}")
@@ -386,7 +386,7 @@ class SchedulerService:
                             reminder_text = "כול הכבוד! 🎉\nאין לך משימות פתוחות כרגע.\n\nתיהנה מהיום! 😊"
                         
                         # Send WhatsApp message
-                        result = self.whatsapp_service.send_message(user.phone_number, reminder_text)
+                        result = self.whatsapp_service.send_proactive(user, reminder_text, 'daily_summary', [str(len(tasks_due_today))])
                         
                         if result.get("success"):
                             print(f"✅ Sent daily reminder to user {user.id} ({len(tasks_due_today)} tasks)")
@@ -451,7 +451,7 @@ class SchedulerService:
                 reminder_text += "כדי לסמן כהושלמה, כתב 'סיימתי' והתיאור של המשימה."
 
                 # Send WhatsApp message
-                result = self.whatsapp_service.send_message(user.phone_number, reminder_text)
+                result = self.whatsapp_service.send_proactive(user, reminder_text, 'task_reminder', [current_task.description])
 
                 if result.get("success"):
                     print(f"Sent reminder for task '{current_task.description[:50]}...' to user {user.phone_number}")

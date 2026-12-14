@@ -2,7 +2,8 @@
 AI service for handling Gemini API interactions and task parsing
 """
 import os
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 import json
 import time
 import random
@@ -23,11 +24,17 @@ class AIService:
         if not self.api_key:
             raise ValueError("GEMINI_API_KEY environment variable is required")
         
-        # Configure Gemini
-        genai.configure(api_key=self.api_key)
-        # You've already correctly updated this to flash!
-        self.model = genai.GenerativeModel('gemini-3.1-flash-lite') 
-        
+        self.client = genai.Client(api_key=self.api_key)
+        self.agent_model = os.getenv('GEMINI_AGENT_MODEL', 'gemini-4-hydrogen')  # unused until Phase 1
+        self.fast_model = os.getenv('GEMINI_FAST_MODEL', 'gemini-3.1-flash-lite')
+
+        # Token budget tracking (Redis, in-memory fallback)
+        self.redis_client = redis_client
+        self.daily_token_budget = int(os.getenv('AGENT_DAILY_TOKEN_BUDGET', '400000'))
+        self._token_counts: Dict[str, int] = {}
+        self._warned_over_budget = set()
+        self.monitoring_service = None  # set by app.py for admin alerts
+
         # Rate limiting and circuit breaker
         self.rate_limiter = APIRateLimiter(
             service_name="gemini",
@@ -239,8 +246,8 @@ User Message to Analyze: {message}"""
                 full_prompt += f"User message: {user_message}\n\nPlease respond helpfully:"
             
             # Make API call with exponential backoff
-            response = self._make_api_call_with_retry(full_prompt)
-            
+            response = self._make_api_call_with_retry(full_prompt, user_id=user_id)
+
             # Record success
             self.circuit_breaker.record_success()
             
@@ -254,7 +261,7 @@ User Message to Analyze: {message}"""
     # ======================================================================
     # === THIS IS THE UPDATED FUNCTION WITH THE SIMPLE, EFFECTIVE FIX ===
     # ======================================================================
-    def parse_tasks(self, message_text: str) -> List[Dict[str, Any]]:
+    def parse_tasks(self, message_text: str, user_id=None) -> List[Dict[str, Any]]:
         """Parse tasks from user message using AI"""
         from datetime import datetime
         
@@ -279,7 +286,7 @@ User Message to Analyze: {message}"""
             )
             
             # Make API call
-            response_text = self._make_api_call_with_retry(prompt)
+            response_text = self._make_api_call_with_retry(prompt, user_id=user_id)
             
             # === DEBUG: Show raw AI response ===
             print(f"🔥 DEBUG parse_tasks - Raw AI Response:")
@@ -378,15 +385,13 @@ User Message to Analyze: {message}"""
             self.circuit_breaker.record_failure(e)
             return []
     
-    def parse_tasks_from_audio(self, audio_data: bytes, mime_type: str = "audio/ogg") -> List[Dict[str, Any]]:
+    def parse_tasks_from_audio(self, audio_data: bytes, mime_type: str = "audio/ogg", user_id=None) -> List[Dict[str, Any]]:
         """
         Parse tasks from audio using Gemini's multimodal capabilities
         Transcribes and extracts tasks in one API call
         """
         from datetime import datetime
-        import tempfile
-        import os
-        
+
         try:
             # Check rate limiting
             allowed, error_msg = self.rate_limiter.is_allowed()
@@ -462,90 +467,67 @@ If the audio is just conversation with no tasks, return empty tasks array.
 Always include the transcription for transparency.
 """
 
-            # Save audio to temporary file for Gemini upload
-            print(f"📤 Preparing audio for Gemini ({len(audio_data)} bytes)...")
+            print(f"📤 Sending audio to Gemini ({len(audio_data)} bytes)...")
+            audio_part = types.Part.from_bytes(data=audio_data, mime_type=mime_type)
+
+            # Generate content with audio + prompt
+            print("🤖 Processing audio with Gemini...")
+            response = self.client.models.generate_content(
+                model=self.fast_model,
+                contents=[audio_prompt, audio_part],
+            )
+            self._log_usage(response, user_id, self.fast_model)
             
-            # Determine file extension from mime_type
-            extension = '.ogg'
-            if 'opus' in mime_type.lower():
-                extension = '.opus'
-            elif 'mpeg' in mime_type.lower() or 'mp3' in mime_type.lower():
-                extension = '.mp3'
-            elif 'wav' in mime_type.lower():
-                extension = '.wav'
+            if not response or not response.text:
+                print("⚠️ Empty response from Gemini for audio")
+                return []
             
-            # Create temporary file
-            with tempfile.NamedTemporaryFile(suffix=extension, delete=False) as temp_file:
-                temp_file.write(audio_data)
-                temp_path = temp_file.name
+            response_text = response.text
+            print(f"📄 Gemini audio response: {response_text[:200]}...")
+            
+            # Parse JSON response
+            match = re.search(r"\{.*\}", response_text, re.DOTALL)
+            if not match:
+                print(f"❌ No JSON found in Gemini audio response")
+                return []
+            
+            cleaned_response = match.group(0)
             
             try:
-                # Upload audio file to Gemini
-                print(f"📤 Uploading audio to Gemini...")
-                audio_file = genai.upload_file(path=temp_path, mime_type=mime_type)
-                print(f"✅ Audio uploaded to Gemini: {audio_file.name}")
+                parsed_data = json.loads(cleaned_response)
+                transcription = parsed_data.get('transcription', '')
+                tasks = parsed_data.get('tasks', [])
                 
-                # Generate content with audio + prompt
-                print("🤖 Processing audio with Gemini...")
-                response = self.model.generate_content([audio_prompt, audio_file])
+                print(f"🎤 Transcription: {transcription}")
+                print(f"📋 Extracted {len(tasks)} tasks from audio")
                 
-                if not response or not response.text:
-                    print("⚠️ Empty response from Gemini for audio")
-                    return []
+                # Validate and clean tasks
+                valid_tasks = []
+                for task in tasks:
+                    if (task.get('description') or task.get('title')) and len((task.get('description') or task.get('title', '')).strip()) > 0:
+                        valid_tasks.append({
+                            'action': task.get('action', 'add'),
+                            'description': (task.get('description') or task.get('title', '')).strip(),
+                            'due_date': task.get('due_date'),
+                            'status': task.get('status', 'pending'),
+                            'task_id': task.get('task_id'),
+                            'new_description': task.get('new_description'),
+                            'recurrence_pattern': task.get('recurrence_pattern'),
+                            'recurrence_interval': task.get('recurrence_interval'),
+                            'recurrence_days_of_week': task.get('recurrence_days_of_week'),
+                            'recurrence_day_of_month': task.get('recurrence_day_of_month'),
+                            'recurrence_end_date': task.get('recurrence_end_date'),
+                            'transcription': transcription  # Include transcription
+                        })
                 
-                response_text = response.text
-                print(f"📄 Gemini audio response: {response_text[:200]}...")
+                self.circuit_breaker.record_success()
+                return valid_tasks
                 
-                # Parse JSON response
-                match = re.search(r"\{.*\}", response_text, re.DOTALL)
-                if not match:
-                    print(f"❌ No JSON found in Gemini audio response")
-                    return []
+            except json.JSONDecodeError as e:
+                print(f"❌ Failed to parse Gemini audio response as JSON: {e}")
+                print(f"Raw response: {response_text}")
+                return []
                 
-                cleaned_response = match.group(0)
-                
-                try:
-                    parsed_data = json.loads(cleaned_response)
-                    transcription = parsed_data.get('transcription', '')
-                    tasks = parsed_data.get('tasks', [])
-                    
-                    print(f"🎤 Transcription: {transcription}")
-                    print(f"📋 Extracted {len(tasks)} tasks from audio")
-                    
-                    # Validate and clean tasks
-                    valid_tasks = []
-                    for task in tasks:
-                        if (task.get('description') or task.get('title')) and len((task.get('description') or task.get('title', '')).strip()) > 0:
-                            valid_tasks.append({
-                                'action': task.get('action', 'add'),
-                                'description': (task.get('description') or task.get('title', '')).strip(),
-                                'due_date': task.get('due_date'),
-                                'status': task.get('status', 'pending'),
-                                'task_id': task.get('task_id'),
-                                'new_description': task.get('new_description'),
-                                'recurrence_pattern': task.get('recurrence_pattern'),
-                                'recurrence_interval': task.get('recurrence_interval'),
-                                'recurrence_days_of_week': task.get('recurrence_days_of_week'),
-                                'recurrence_day_of_month': task.get('recurrence_day_of_month'),
-                                'recurrence_end_date': task.get('recurrence_end_date'),
-                                'transcription': transcription  # Include transcription
-                            })
-                    
-                    self.circuit_breaker.record_success()
-                    return valid_tasks
-                    
-                except json.JSONDecodeError as e:
-                    print(f"❌ Failed to parse Gemini audio response as JSON: {e}")
-                    print(f"Raw response: {response_text}")
-                    return []
-                    
-            finally:
-                # Clean up temp file
-                try:
-                    os.unlink(temp_path)
-                except Exception:
-                    pass
-            
         except Exception as e:
             print(f"❌ Audio task parsing error: {e}")
             import traceback
@@ -553,12 +535,59 @@ Always include the transcription for transparency.
             self.circuit_breaker.record_failure(e)
             return []
     
-    def _make_api_call_with_retry(self, prompt: str, max_retries: int = 3) -> str:
+    def _day_key(self, user_id) -> str:
+        from datetime import datetime
+        return f"tokens:{user_id}:{datetime.now(pytz.timezone('Asia/Jerusalem')).strftime('%Y-%m-%d')}"
+
+    def _get_daily_tokens(self, user_id) -> int:
+        key = self._day_key(user_id)
+        if self.redis_client:
+            try:
+                return int(self.redis_client.get(key) or 0)
+            except Exception:
+                pass
+        return self._token_counts.get(key, 0)
+
+    def is_over_budget(self, user_id) -> bool:
+        """True if the user's token total today reached AGENT_DAILY_TOKEN_BUDGET"""
+        return user_id is not None and self._get_daily_tokens(user_id) >= self.daily_token_budget
+
+    def _log_usage(self, response, user_id, model: str):
+        """Log token usage for one model call and update the per-user daily counter"""
+        try:
+            u = getattr(response, 'usage_metadata', None)
+            tin = (getattr(u, 'prompt_token_count', 0) or 0)
+            tout = (getattr(u, 'candidates_token_count', 0) or 0) + (getattr(u, 'thoughts_token_count', 0) or 0)
+            cached = (getattr(u, 'cached_content_token_count', 0) or 0)
+            print(f"🧮 tokens user={user_id if user_id is not None else '-'} model={model} in={tin} out={tout} cached={cached}")
+            if user_id is None:
+                return
+            key = self._day_key(user_id)
+            total = None
+            if self.redis_client:
+                try:
+                    total = int(self.redis_client.incrby(key, tin + tout))
+                    self.redis_client.expire(key, 2 * 86400)
+                except Exception:
+                    total = None
+            if total is None:
+                total = self._token_counts[key] = self._token_counts.get(key, 0) + tin + tout
+            if total >= self.daily_token_budget and key not in self._warned_over_budget:
+                self._warned_over_budget.add(key)
+                msg = f"User {user_id} passed daily token budget ({total}/{self.daily_token_budget})"
+                print(f"⚠️ {msg}")
+                if self.monitoring_service:
+                    self.monitoring_service.send_alert(msg, alert_type=f"token_budget_{key}")
+        except Exception as e:
+            print(f"⚠️ Token usage logging failed: {e}")
+
+    def _make_api_call_with_retry(self, prompt: str, max_retries: int = 3, user_id=None) -> str:
         """Make Gemini API call with exponential backoff retry"""
         for attempt in range(max_retries):
             try:
-                response = self.model.generate_content(prompt)
-                
+                response = self.client.models.generate_content(model=self.fast_model, contents=prompt)
+                self._log_usage(response, user_id, self.fast_model)
+
                 if response.candidates and response.candidates[0].content:
                     return response.candidates[0].content.parts[0].text
                 else:

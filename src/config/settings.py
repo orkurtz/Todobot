@@ -12,7 +12,7 @@ class Config:
     SECRET_KEY = os.getenv('SECRET_KEY', 'your-secret-key-here')
     
     # Database settings
-    DATABASE_URL = os.getenv('DATABASE_URL', 'postgresql://postgres:AXtAYtrWslXxwKUBmKpWRjOLcFWgrnli@centerbeam.proxy.rlwy.net:52364/railway')
+    DATABASE_URL = os.getenv('DATABASE_URL')  # required; no default (None if unset)
     SQLALCHEMY_DATABASE_URI = DATABASE_URL
     SQLALCHEMY_TRACK_MODIFICATIONS = False
     
@@ -23,6 +23,8 @@ class Config:
     
     # AI settings
     GEMINI_API_KEY = os.getenv('GEMINI_API_KEY')
+    GEMINI_AGENT_MODEL = os.getenv('GEMINI_AGENT_MODEL', 'gemini-4-hydrogen')
+    GEMINI_FAST_MODEL = os.getenv('GEMINI_FAST_MODEL', 'gemini-3.1-flash-lite')
     
     # Redis settings
     REDIS_URL = os.getenv('REDIS_URL', 'redis://localhost:6379')

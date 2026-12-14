@@ -39,6 +39,8 @@ class WhatsAppService:
             failure_threshold=5,
             recovery_timeout=60
         )
+        self.redis_client = redis_client
+        self._pending_fallbacks: Dict[str, str] = {}  # in-memory fallback when Redis is unavailable
     
     def send_message(self, to: str, text: str) -> Dict[str, Any]:
         """Send a text message via WhatsApp API with RTL support"""
@@ -71,6 +73,107 @@ class WhatsAppService:
             self.circuit_breaker.record_failure(e)
             return {"success": False, "error": str(e)}
     
+    def send_template(self, to: str, template_name: str, params: List[str], language: str = 'he') -> Dict[str, Any]:
+        """Send an approved template message (works outside the 24h window)"""
+        allowed, error_msg = self.rate_limiter.is_allowed()
+        if not allowed:
+            return {"success": False, "error": f"Rate limit exceeded: {error_msg}"}
+
+        available, status_msg = self.circuit_breaker.is_available()
+        if not available:
+            return {"success": False, "error": f"Service unavailable: {status_msg}"}
+
+        payload = {
+            "messaging_product": "whatsapp",
+            "to": to,
+            "type": "template",
+            "template": {
+                "name": template_name,
+                "language": {"code": language},
+                "components": [{
+                    "type": "body",
+                    "parameters": [{"type": "text", "text": str(p)} for p in params]
+                }]
+            }
+        }
+
+        try:
+            response = self._make_api_call_with_retry(payload)
+            self.circuit_breaker.record_success()
+            return {"success": True, "response": response}
+        except Exception as e:
+            print(f"❌ WhatsApp send template error: {e}")
+            self.circuit_breaker.record_failure(e)
+            return {"success": False, "error": str(e)}
+
+    def send_proactive(self, user, text: str, template_name: str, params: List[str]) -> Dict[str, Any]:
+        """Try free-form first. Outside the 24h window Meta usually accepts the send and reports 131047
+        later via the status webhook, so a pending template fallback is stored (see handle_failed_status)."""
+        result = self.send_message(user.phone_number, text)
+        templates_on = os.getenv('WA_TEMPLATES_ENABLED', 'false').lower() == 'true'
+        if result.get("success"):
+            if templates_on:
+                try:
+                    wamid = result["response"]["messages"][0]["id"]
+                    self._store_fallback(wamid, {"user_id": user.id, "phone": user.phone_number,
+                                                 "template_name": template_name, "params": list(params)})
+                except (KeyError, IndexError, TypeError):
+                    pass
+            return result
+        if '131047' not in str(result.get("error", "")):
+            return result
+        if templates_on:
+            return self.send_template(user.phone_number, template_name, params)
+        print(f"❌ Reminder NOT delivered to user {user.id}: outside 24h window and templates disabled "
+              f"(set WA_TEMPLATES_ENABLED=true after templates are approved)")
+        return result
+
+    def _store_fallback(self, wamid: str, record: Dict[str, Any]):
+        key, payload = f"wa_fallback:{wamid}", json.dumps(record)
+        if self.redis_client is not None:
+            try:
+                self.redis_client.setex(key, 3600, payload)
+                return
+            except Exception as e:
+                print(f"⚠️ Redis unavailable for fallback record, using memory: {e}")
+        self._pending_fallbacks[key] = payload
+
+    def _pop_fallback(self, wamid: str) -> Optional[Dict[str, Any]]:
+        key = f"wa_fallback:{wamid}"
+        raw = self._pending_fallbacks.pop(key, None)
+        if raw is None and self.redis_client is not None:
+            try:
+                raw = self.redis_client.get(key)
+                if raw is not None:
+                    self.redis_client.delete(key)
+            except Exception as e:
+                print(f"⚠️ Redis error reading fallback record: {e}")
+        if raw is None:
+            return None
+        if isinstance(raw, bytes):
+            raw = raw.decode('utf-8')
+        return json.loads(raw)
+
+    def handle_failed_status(self, wamid: str, error_codes: List[int]):
+        """Called from the status webhook when a message failed; sends the template fallback on 131047"""
+        if 131047 not in (error_codes or []):
+            return
+        record = self._pop_fallback(wamid)
+        if not record:
+            print(f"❌ Not delivered (outside 24h window): wamid={wamid}")
+            return
+        result = self.send_template(record["phone"], record["template_name"], record["params"])
+        if result.get("success"):
+            print(f"✅ Template fallback sent for wamid={wamid} (user {record['user_id']}, {record['template_name']})")
+        else:
+            print(f"❌ Template fallback FAILED for wamid={wamid} (user {record['user_id']}): {result.get('error')}")
+
+    def send_reply(self, to: str, reply: dict) -> Dict[str, Any]:
+        """Send a Reply dict ({"text", "buttons"?}) - text + buttons only for now"""
+        if reply.get("buttons"):
+            return self.send_interactive_message(to, reply["text"], reply["buttons"])
+        return self.send_message(to, reply["text"])
+
     def send_interactive_message(self, to: str, text: str, buttons: List[Dict] = None) -> Dict[str, Any]:
         """Send an interactive message with buttons"""
         # Check rate limiting

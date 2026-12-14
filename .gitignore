@@ -46,3 +46,5 @@ ngrok.zip
 # Temporary files
 temp/
 tmp/ 
+# Local CLI chat database
+local_chat.db
