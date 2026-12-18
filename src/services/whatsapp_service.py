@@ -11,6 +11,12 @@ from typing import Dict, Any, List, Optional
 from ..utils.rate_limiter import APIRateLimiter
 from ..utils.circuit_breaker import CircuitBreaker
 
+TEXT_LIMIT = 4096        # plain text body
+BUTTON_BODY_LIMIT = 1024  # reply buttons body (official docs)
+LIST_BODY_LIMIT = 4096    # list body (official docs)
+SHORT_BODY = "מה עושים? 👇"
+
+
 class WhatsAppService:
     """Handle WhatsApp API interactions"""
     
@@ -43,7 +49,14 @@ class WhatsAppService:
         self._pending_fallbacks: Dict[str, str] = {}  # in-memory fallback when Redis is unavailable
     
     def send_message(self, to: str, text: str) -> Dict[str, Any]:
-        """Send a text message via WhatsApp API with RTL support"""
+        """Send a text message via WhatsApp API with RTL support (splits >4096 chars on line breaks)"""
+        if len(text) > TEXT_LIMIT:
+            result = {"success": True}
+            for chunk in self._split_text(text, TEXT_LIMIT):
+                result = self.send_message(to, chunk)
+                if not result.get("success"):
+                    return result
+            return result
         # Check rate limiting
         allowed, error_msg = self.rate_limiter.is_allowed()
         if not allowed:
@@ -106,10 +119,14 @@ class WhatsAppService:
             self.circuit_breaker.record_failure(e)
             return {"success": False, "error": str(e)}
 
-    def send_proactive(self, user, text: str, template_name: str, params: List[str]) -> Dict[str, Any]:
+    def send_proactive(self, user, text: str, template_name: str, params: List[str],
+                       buttons: Optional[List[Dict]] = None) -> Dict[str, Any]:
         """Try free-form first. Outside the 24h window Meta usually accepts the send and reports 131047
         later via the status webhook, so a pending template fallback is stored (see handle_failed_status)."""
-        result = self.send_message(user.phone_number, text)
+        if buttons:
+            result = self.send_interactive_message(user.phone_number, text, buttons)
+        else:
+            result = self.send_message(user.phone_number, text)
         templates_on = os.getenv('WA_TEMPLATES_ENABLED', 'false').lower() == 'true'
         if result.get("success"):
             if templates_on:
@@ -168,14 +185,43 @@ class WhatsAppService:
         else:
             print(f"❌ Template fallback FAILED for wamid={wamid} (user {record['user_id']}): {result.get('error')}")
 
+    @staticmethod
+    def _split_text(text: str, limit: int) -> List[str]:
+        """Split on line breaks into chunks <= limit (hard-cut a single over-long line)"""
+        chunks, cur = [], ""
+        for line in text.split("\n"):
+            while len(line) > limit:
+                if cur:
+                    chunks.append(cur)
+                    cur = ""
+                chunks.append(line[:limit])
+                line = line[limit:]
+            if cur and len(cur) + 1 + len(line) > limit:
+                chunks.append(cur)
+                cur = line
+            else:
+                cur = f"{cur}\n{line}" if cur else line
+        if cur:
+            chunks.append(cur)
+        return chunks or [text]
+
     def send_reply(self, to: str, reply: dict) -> Dict[str, Any]:
-        """Send a Reply dict ({"text", "buttons"?, "list"?})"""
+        """Send a Reply dict ({"text", "buttons"?, "list"?}).
+        Preference: list -> buttons -> text; exactly one user-visible version is delivered."""
+        text = reply["text"]
+        limit = LIST_BODY_LIMIT if (reply.get("list") and not reply.get("buttons")) else BUTTON_BODY_LIMIT
+        body = text
+        if (reply.get("list") or reply.get("buttons")) and len(text) > limit:
+            sent = self.send_message(to, text)  # full text first, then a short interactive body
+            if not sent.get("success"):
+                return sent
+            body = SHORT_BODY
         if reply.get("list"):
             lst = reply["list"]
-            return self.send_list(to, reply["text"], lst["button"], lst["rows"])
+            return self.send_list(to, body, lst["button"], lst["rows"])
         if reply.get("buttons"):
-            return self.send_interactive_message(to, reply["text"], reply["buttons"])
-        return self.send_message(to, reply["text"])
+            return self.send_interactive_message(to, body, reply["buttons"])
+        return self.send_message(to, body)
 
     def send_list(self, to: str, body: str, button_label: str, rows: List[Dict]) -> Dict[str, Any]:
         """Send an interactive list message (one section; Graph limits: button 20, title 24, description 72, 10 rows)"""
@@ -187,6 +233,11 @@ class WhatsAppService:
             return {"success": False, "error": f"Service unavailable: {status_msg}"}
         if not rows:
             return self.send_message(to, body)
+        if len(body) > LIST_BODY_LIMIT:
+            sent = self.send_message(to, body)
+            if not sent.get("success"):
+                return sent
+            body = SHORT_BODY
 
         section_rows = []
         for r in rows[:10]:
@@ -200,7 +251,7 @@ class WhatsAppService:
             "type": "interactive",
             "interactive": {
                 "type": "list",
-                "body": {"text": body[:1024]},
+                "body": {"text": body},
                 "action": {"button": button_label[:20], "sections": [{"title": "אפשרויות", "rows": section_rows}]}
             }
         }
@@ -229,6 +280,12 @@ class WhatsAppService:
             # Fallback to regular message if no buttons
             return self.send_message(to, text)
         
+        if len(text) > BUTTON_BODY_LIMIT:
+            sent = self.send_message(to, text)
+            if not sent.get("success"):
+                return sent
+            text = SHORT_BODY
+
         # Build interactive message payload
         interactive_buttons = []
         for i, button in enumerate(buttons[:3]):  # WhatsApp allows max 3 buttons

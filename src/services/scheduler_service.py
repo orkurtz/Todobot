@@ -448,10 +448,16 @@ class SchedulerService:
                         reminder_text += f"⏰ משימה להיום בשעה {due_local.strftime('%H:%M')}\n\n"
                     else:
                         reminder_text += f"⏰ משימה ל{due_local.strftime('%d/%m/%Y')} בשעה {due_local.strftime('%H:%M')}\n\n"
-                reminder_text += "כדי לסמן כהושלמה, כתב 'סיימתי' והתיאור של המשימה."
+                reminder_text += "אפשר לסמן כבוצע או לדחות בלחיצה 👇"
+                reminder_buttons = [
+                    {"id": f"task:done:{current_task.id}", "title": "✅ בוצע"},
+                    {"id": f"task:hour:{current_task.id}", "title": "⏰ בעוד שעה"},
+                    {"id": f"task:tomorrow:{current_task.id}", "title": "📅 למחר"},
+                ]
 
                 # Send WhatsApp message
-                result = self.whatsapp_service.send_proactive(user, reminder_text, 'task_reminder', [current_task.description])
+                result = self.whatsapp_service.send_proactive(user, reminder_text, 'task_reminder', [current_task.description],
+                                                              buttons=reminder_buttons)
 
                 if result.get("success"):
                     print(f"Sent reminder for task '{current_task.description[:50]}...' to user {user.phone_number}")

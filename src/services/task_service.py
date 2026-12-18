@@ -147,6 +147,41 @@ class TaskService:
             db.session.rollback()
             return False, f"Failed to delete task: {str(e)}"
     
+    def reopen_task(self, task_id: int, user_id: int) -> Tuple[bool, str]:
+        """Undo a completion: back to pending, completed_at cleared, calendar event restored (best effort)."""
+        try:
+            task = Task.query.filter_by(id=task_id, user_id=user_id).first()
+            if not task:
+                return False, "❌ המשימה לא נמצאה או שאינה שייכת לך"
+            if task.is_recurring or task.status != 'completed':
+                return False, "❌ המשימה לא מסומנת כהושלמה"
+            task.status = 'pending'
+            task.completed_at = None
+            task.updated_at = datetime.utcnow()
+            task.last_modified_at = datetime.utcnow()
+            db.session.commit()
+            if self.calendar_service and task.calendar_event_id:
+                try:
+                    ok, error = self.calendar_service.update_calendar_event(task)
+                    if not ok:
+                        print(f"⚠️ Failed to restore calendar event: {error}")
+                except Exception as e:
+                    print(f"⚠️ Calendar sync error (non-fatal): {e}")
+            return True, f"Task reopened: {task.description[:50]}"
+        except Exception as e:
+            print(f"❌ Failed to reopen task: {e}")
+            db.session.rollback()
+            return False, f"Failed to reopen task: {str(e)}"
+
+    def _remember_shown(self, user_id: int, tasks: List[Task]):
+        """Freeze the numbering of a pending list the user is about to see (never patterns / completed lists)."""
+        try:
+            if tasks and all(t.status == 'pending' and not t.is_recurring for t in tasks):
+                from . import task_ui
+                task_ui.save_shown_list(user_id, [t.id for t in tasks])
+        except Exception as e:
+            print(f"⚠️ Could not save shown list: {e}")
+
     def get_task_stats(self, user_id: int) -> Dict[str, Any]:
         """Get user's task statistics"""
         try:
@@ -971,15 +1006,8 @@ class TaskService:
         try:
             # Check if description is a digit
             if description.isdigit():
-                task_id = int(description)
-                
-                # Try as task ID first (check if task with that ID exists for user)
-                success, message = self._complete_task_by_id(user_id, task_id)
-                if success:
-                    return success, message
-                
-                # If not found by ID, try as position number
-                return self._complete_task_by_number(user_id, task_id)
+                # Position in the list last shown (resolve_number falls back to a task id)
+                return self._complete_task_by_number(user_id, int(description))
             
             # Otherwise, try to complete by description match
             return self._complete_task_by_description(user_id, description)
@@ -1006,27 +1034,18 @@ class TaskService:
             return False, str(e)
     
     def _complete_task_by_number(self, user_id: int, task_number: int) -> Tuple[bool, str]:
-        """Complete task by its number in the list"""
+        """Complete task by its number in the list last shown to the user (frozen numbering)"""
         try:
-            # Get pending tasks
-            tasks = self.get_user_tasks(user_id, status='pending', limit=100)
-            
-            if not tasks:
-                return False, "❌ לא נמצאו משימות פתוחות"
-            
-            if task_number < 1 or task_number > len(tasks):
-                return False, f"❌ משימה מספר {task_number} לא נמצאה. יש לך {len(tasks)} משימות פתוחות."
-            
-            # Select the task by number (1-indexed)
-            task_to_complete = tasks[task_number - 1]
-            
-            # Mark as completed
+            from . import task_ui
+            tid = task_ui.resolve_number(user_id, task_number, self, allow_id=True)
+            task_to_complete = Task.query.filter_by(id=tid, user_id=user_id).first() if tid else None
+            if not task_to_complete:
+                return False, f"❌ משימה מספר {task_number} לא נמצאה ברשימה. כתוב *משימות* להצגת הרשימה."
             success, message = self.complete_task(task_to_complete.id, user_id)
             if success:
-                return True, f"\"{task_to_complete.description[:50]}\" \u200f(#{task_to_complete.id})"
+                return True, f"\"{task_to_complete.description[:200]}\" \u200f(#{task_to_complete.id})"
             else:
                 return False, message
-                
         except Exception as e:
             print(f"❌ Error completing task by number: {e}")
             return False, str(e)
@@ -1134,15 +1153,8 @@ class TaskService:
         try:
             # Check if description is a digit
             if description.isdigit():
-                task_id = int(description)
-                
-                # Try as task ID first (check if task with that ID exists for user)
-                success, message = self._delete_task_by_id(user_id, task_id)
-                if success:
-                    return success, message
-                
-                # If not found by ID, try as position number
-                return self._delete_task_by_number(user_id, task_id)
+                # Position in the list last shown (resolve_number falls back to a task id)
+                return self._delete_task_by_number(user_id, int(description))
             
             # Otherwise, try to delete by description match
             return self._delete_task_by_description(user_id, description)
@@ -1169,27 +1181,19 @@ class TaskService:
             return False, str(e)
     
     def _delete_task_by_number(self, user_id: int, task_number: int) -> Tuple[bool, str]:
-        """Delete task by its number in the list"""
+        """Delete task by its number in the list last shown to the user (frozen numbering)"""
         try:
-            # Get pending tasks
-            tasks = self.get_user_tasks(user_id, status='pending', limit=100)
-            
-            if not tasks:
-                return False, "❌ לא נמצאו משימות פתוחות"
-            
-            if task_number < 1 or task_number > len(tasks):
-                return False, f"❌ משימה מספר {task_number} לא נמצאה. יש לך {len(tasks)} משימות פתוחות."
-            
-            # Select the task by number (1-indexed)
-            task_to_delete = tasks[task_number - 1]
-            
-            # Delete the task
-            success, message = self.delete_task(task_to_delete.id, user_id)
+            from . import task_ui
+            tid = task_ui.resolve_number(user_id, task_number, self, allow_id=True)
+            task_to_delete = Task.query.filter_by(id=tid, user_id=user_id).first() if tid else None
+            if not task_to_delete:
+                return False, f"❌ משימה מספר {task_number} לא נמצאה ברשימה. כתוב *משימות* להצגת הרשימה."
+            desc, tid = task_to_delete.description, task_to_delete.id
+            success, message = self.delete_task(tid, user_id)
             if success:
-                return True, f"\"{task_to_delete.description[:50]}\" \u200f(#{task_to_delete.id})"
+                return True, f"\"{desc[:200]}\" \u200f(#{tid})"
             else:
                 return False, message
-                
         except Exception as e:
             print(f"❌ Error deleting task by number: {e}")
             return False, str(e)
@@ -1269,18 +1273,12 @@ class TaskService:
             
             # Parse task ID or description
             if task_id_str.isdigit():
-                task_id = int(task_id_str)
-                
-                # Try as database ID first
-                task = Task.query.filter_by(id=task_id, user_id=user_id, status='pending').first()
-                
+                from . import task_ui
+                tid = task_ui.resolve_number(user_id, int(task_id_str), self, allow_id=True)
+                task = Task.query.filter_by(id=tid, user_id=user_id, status='pending').first() if tid else None
                 if not task:
-                    # Try as position number
-                    tasks = self.get_user_tasks(user_id, status='pending', limit=100)
-                    if task_id < 1 or task_id > len(tasks):
-                        return False, f"❌ משימה #{task_id} לא נמצאה. יש לך {len(tasks)} משימות פתוחות."
-                    task = tasks[task_id - 1]
-                    task_id = task.id
+                    return False, f"❌ משימה מספר {task_id_str} לא נמצאה ברשימה. כתוב *משימות* להצגת הרשימה."
+                task_id = task.id
             else:
                 # Try to match by description
                 tasks = Task.query.filter(
@@ -1352,23 +1350,12 @@ class TaskService:
             
             # Parse task ID or description (same logic as update)
             if task_id_str.isdigit():
-                task_id = int(task_id_str)
-                print(f"   Searching for task with ID={task_id}")
-                
-                task = Task.query.filter_by(id=task_id, user_id=user_id, status='pending').first()
-                
+                from . import task_ui
+                tid = task_ui.resolve_number(user_id, int(task_id_str), self, allow_id=True)
+                task = Task.query.filter_by(id=tid, user_id=user_id, status='pending').first() if tid else None
                 if not task:
-                    print(f"   ⚠️ Task ID={task_id} not found in DB (or not pending)")
-                    tasks = self.get_user_tasks(user_id, status='pending', limit=100)
-                    print(f"   Trying position-based: user has {len(tasks)} pending tasks")
-                    if task_id < 1 or task_id > len(tasks):
-                        print(f"   ❌ Position {task_id} out of range (1-{len(tasks)})")
-                        return False, f"❌ משימה #{task_id} לא נמצאה. יש לך {len(tasks)} משימות פתוחות."
-                    task = tasks[task_id - 1]
-                    task_id = task.id
-                    print(f"   ✅ Found task by position: position {task_id_str} → DB ID {task_id}")
-                else:
-                    print(f"   ✅ Found task by DB ID: {task_id}")
+                    return False, f"❌ משימה מספר {task_id_str} לא נמצאה ברשימה. כתוב *משימות* להצגת הרשימה."
+                task_id = task.id
             else:
                 # Try to match by description
                 print(f"   Searching for task by description: '{task_id_str}'")
@@ -1526,6 +1513,7 @@ class TaskService:
                         return f"📋 אין לך משימות ל{date_display}"
                     
                     result = f"📋 המשימות שלך ל{date_display} ({len(tasks)}):\n\n"
+                    self._remember_shown(user_id, tasks)
                     result += self.format_task_list(tasks)
                     return result
             
@@ -1580,6 +1568,7 @@ class TaskService:
                     local_date = parsed_date.astimezone(self.israel_tz)
                     date_display = local_date.strftime('%d/%m/%Y')
                     result = f"📋 המשימות שלך ל{date_display} ({len(tasks)}):\n\n"
+                    self._remember_shown(user_id, tasks)
                     result += self.format_task_list(tasks)
                     return result
             
@@ -1627,6 +1616,7 @@ class TaskService:
                         return f"📋 {task.description}\n(אין תאריך יעד מוגדר)"
                 else:
                     result = f"מצאתי {len(matches)} משימות התואמות:\n"
+                    self._remember_shown(user_id, [t for t, _score in matches])
                     for i, (task, score) in enumerate(matches, 1):
                         if task.due_date:
                             local_time = task.due_date.replace(tzinfo=pytz.UTC).astimezone(self.israel_tz)
@@ -1647,6 +1637,7 @@ class TaskService:
                     return "📋 אין לך משימות פתוחות כרגע!"
                 
                 result = f"📋 המשימות שלך ({len(tasks)}):\n\n"
+                self._remember_shown(user_id, tasks)
                 result += self.format_task_list(tasks)
                 return result
             
@@ -1666,6 +1657,7 @@ class TaskService:
                     return "📋 אין לך משימות פתוחות כרגע!"
                 
                 result = f"📋 המשימות שלך ({len(tasks)}):\n\n"
+                self._remember_shown(user_id, tasks)
                 result += self.format_task_list(tasks)
                 return result
             

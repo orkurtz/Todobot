@@ -15,7 +15,7 @@ from ..models.database import db, Task
 logger = logging.getLogger(__name__)
 
 ISRAEL_TZ = pytz.timezone('Asia/Jerusalem')
-CONFIRM_TOOLS = {"delete_task", "bulk_reschedule", "stop_recurring"}
+CONFIRM_TOOLS = {"delete_tasks", "bulk_reschedule", "stop_recurring"}
 _DAY_NAMES = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
 _TASK_DURATION_MIN = 30
 
@@ -120,29 +120,56 @@ def find_tasks(user, query, status="pending", **_):
     return {"ok": True, "candidates": cands, "task_ids": [c["id"] for c in cands]}
 
 
-def list_tasks(user, filter="all", limit=20, **_):
-    limit = max(1, min(int(limit or 20), 50))
+def _task_query(user, filter):
+    """Query for a list filter, or None for an invalid filter."""
     now = datetime.utcnow()
     q = Task.query.filter(Task.user_id == user.id, Task.is_recurring == False)  # noqa: E712
     if filter == "completed":
-        q = q.filter(Task.status == "completed").order_by(Task.completed_at.desc())
-    else:
-        q = q.filter(Task.status == "pending")
-        if filter == "today":
-            s, e = _day_bounds_utc(_now_israel().date())
-            q = q.filter(Task.due_date >= _to_utc_naive(s), Task.due_date < _to_utc_naive(e))
-        elif filter == "overdue":
-            q = q.filter(Task.due_date.isnot(None), Task.due_date < now)
-        elif filter == "upcoming":
-            q = q.filter(Task.due_date.isnot(None), Task.due_date >= now)
-        elif filter == "no_date":
-            q = q.filter(Task.due_date.is_(None))
-        elif filter != "all":
-            return {"ok": False, "error": "invalid filter"}
-        q = q.order_by(Task.due_date.asc().nullslast(), Task.created_at.desc())
+        return q.filter(Task.status == "completed").order_by(Task.completed_at.desc())
+    q = q.filter(Task.status == "pending")
+    if filter == "today":
+        s, e = _day_bounds_utc(_now_israel().date())
+        q = q.filter(Task.due_date >= _to_utc_naive(s), Task.due_date < _to_utc_naive(e))
+    elif filter == "overdue":
+        q = q.filter(Task.due_date.isnot(None), Task.due_date < now)
+    elif filter == "upcoming":
+        q = q.filter(Task.due_date.isnot(None), Task.due_date >= now)
+    elif filter == "no_date":
+        q = q.filter(Task.due_date.is_(None))
+    elif filter != "all":
+        return None
+    return q.order_by(Task.due_date.asc().nullslast(), Task.created_at.desc())
+
+
+def list_tasks(user, filter="all", limit=20, **_):
+    limit = max(1, min(int(limit or 20), 50))
+    q = _task_query(user, filter)
+    if q is None:
+        return {"ok": False, "error": "invalid filter"}
     total = q.count()
     tasks = q.limit(limit).all()
     return _tasks_result(tasks, total=total)
+
+
+_LIST_TITLES = {"today": "המשימות להיום", "overdue": "משימות באיחור", "upcoming": "משימות קרובות",
+                "no_date": "משימות ללא תאריך", "all": "המשימות שלך"}
+
+
+def show_task_list(user, filter="all", **_):
+    """Ends the turn: code renders ONE numbered message and freezes the numbering as the shown list."""
+    from . import task_ui
+    if filter == "completed":
+        return {"ok": False, "error": "invalid filter"}
+    q = _task_query(user, filter)
+    if q is None:
+        return {"ok": False, "error": "invalid filter"}
+    total = q.count()
+    tasks = q.limit(task_ui.LIST_MAX).all()
+    if not tasks and filter != "all":
+        reply = {"text": f"📋 אין {_LIST_TITLES[filter]}"}
+    else:
+        reply = task_ui.task_list_reply(user.id, tasks, _LIST_TITLES[filter], total=total)
+    return {"ok": True, "reply": reply, "task_ids": [t.id for t in tasks]}
 
 
 def create_task(user, description, due=None, reminder_minutes_before=None, **_):
@@ -196,10 +223,45 @@ def create_recurring_task(user, description, pattern, time="09:00", interval=1, 
         recurrence_days_of_week=days, recurrence_end_date=end,
         recurrence_day_of_month=int(day_of_month) if day_of_month else None)
     ids = [task.id] + [t.id for t in Task.query.filter_by(parent_recurring_id=task.id).all()]
-    return {"ok": True, "pattern_id": task.id, "first_due": _iso(task.due_date), "task_ids": ids}
+    return {"ok": True, "pattern_id": task.id, "first_due": _iso(task.due_date), "task_ids": ids,
+            "description": task.description, "pattern_text": _task_service()._format_recurrence_pattern(task)}
 
 
-def update_task(user, task_id, description=None, due=None, **_):
+def _int_list(v):
+    if v is None or v == "":
+        return []
+    out = []
+    for x in (v if isinstance(v, (list, tuple)) else [v]):
+        try:
+            i = int(x)
+        except (TypeError, ValueError):
+            continue
+        if i not in out:
+            out.append(i)
+    return out
+
+
+def _targets(user, numbers=None, task_ids=None):
+    """-> (ordered unique ids, unresolved numbers). Numbers are positions in the list last shown to the user;
+    all of them are resolved up front (before any mutation) against the frozen list."""
+    from . import task_ui
+    ids, missing = [], []
+    for n in _int_list(numbers):
+        tid = task_ui.resolve_number(user.id, n, _task_service())
+        if tid is None:
+            missing.append(n)
+        elif tid not in ids:
+            ids.append(tid)
+    for i in _int_list(task_ids):
+        if i not in ids:
+            ids.append(i)
+    return ids, missing
+
+
+def update_task(user, task_id=None, description=None, due=None, number=None, **_):
+    if task_id is None and number is not None:
+        task_id, _missing = _targets(user, numbers=[number])
+        task_id = task_id[0] if task_id else None
     task = _own_task(user, task_id)
     if not task:
         return _not_found()
@@ -213,27 +275,62 @@ def update_task(user, task_id, description=None, due=None, **_):
     return _tasks_result([task], task=_task_dict(task))
 
 
-def complete_task(user, task_id, **_):
-    task = _own_task(user, task_id)
-    if not task:
-        return _not_found()
-    desc = task.description
-    ok, msg = _task_service().complete_task(task.id, user.id)
-    if not ok:
-        return {"ok": False, "error": "complete failed", "detail": msg}
-    return {"ok": True, "completed": {"id": task.id, "description": desc}, "task_ids": [task.id]}
+def _batch(user, numbers, task_ids, act, missing_numbers=None):
+    """Resolve every target first, then run act(task) -> (status, detail) per item. Partial success is fine."""
+    ids, missing = _targets(user, numbers, task_ids)
+    for n in _int_list(missing_numbers):
+        if n not in missing:
+            missing.append(n)
+    if not ids and not missing:
+        return {"ok": False, "error": "numbers or task_ids required"}
+    items, missing_ids = [], []
+    for tid in ids:
+        t = _own_task(user, tid)
+        if not t:
+            missing_ids.append(tid)
+            continue
+        it = {"id": t.id, "description": t.description, "due": _iso(t.due_date)}
+        it["status"], it["detail"] = act(t)
+        if it["status"] == "ok":  # reflect a changed due date (the row is gone after a delete)
+            db.session.expire_all()
+            row = db.session.get(Task, it["id"])
+            it["due"] = _iso(row.due_date) if row else it["due"]
+        items.append(it)
+    good = [i["id"] for i in items if i["status"] in ("ok", "already")]
+    return {"ok": any(i["status"] == "ok" for i in items), "items": items, "missing": missing,
+            "missing_ids": missing_ids, "task_ids": good}
 
 
-def delete_task(user, task_id, **_):
-    task = _own_task(user, task_id)
-    if not task:
-        return _not_found()
-    desc = task.description
-    tid = task.id
-    ok, msg = _task_service().delete_task(tid, user.id)
-    if not ok:
-        return {"ok": False, "error": "delete failed", "detail": msg}
-    return {"ok": True, "deleted": {"id": tid, "description": desc}, "task_ids": [tid]}
+def complete_tasks(user, numbers=None, task_ids=None, **_):
+    def _do_complete(t):
+        if t.status == "completed":
+            return "already", None
+        ok, msg = _task_service().complete_task(t.id, user.id)
+        return ("ok", None) if ok else ("failed", msg)
+    return _batch(user, numbers, task_ids, _do_complete)
+
+
+def delete_tasks(user, numbers=None, task_ids=None, missing_numbers=None, **_):
+    def _do_delete(t):
+        ok, msg = _task_service().delete_task(t.id, user.id)
+        return ("ok", None) if ok else ("failed", msg)
+    return _batch(user, numbers, task_ids, _do_delete, missing_numbers)
+
+
+def reschedule_tasks(user, due=None, numbers=None, task_ids=None, **_):
+    try:
+        due_utc = _to_utc_naive(_parse_local(due))
+    except ValueError:
+        due_utc = None
+    if not due_utc:
+        return {"ok": False, "error": "valid due required"}
+
+    def _do_reschedule(t):
+        if t.status == "completed":
+            return "already", None
+        ok, msg = _task_service().update_task(t.id, user.id, new_due_date=due_utc)
+        return ("ok", None) if ok else ("failed", msg)
+    return _batch(user, numbers, task_ids, _do_reschedule)
 
 
 def bulk_reschedule(user, filter, target, **_):
@@ -285,7 +382,8 @@ def update_recurring(user, pattern_id, description=None, time=None, pattern=None
     ok, msg = _task_service().update_recurring_pattern(p.id, user.id, data)
     if not ok:
         return {"ok": False, "error": "update failed", "detail": msg}
-    return {"ok": True, "pattern_id": p.id, "task_ids": [p.id]}
+    db.session.refresh(p)
+    return {"ok": True, "pattern_id": p.id, "description": p.description, "task_ids": [p.id]}
 
 
 def _fetch_events(user, start_local, end_local):
@@ -375,7 +473,8 @@ def ask_user_choice(user, **_):
 _TOOLS = {
     "find_tasks": find_tasks, "list_tasks": list_tasks, "create_task": create_task,
     "create_recurring_task": create_recurring_task, "update_task": update_task,
-    "complete_task": complete_task, "delete_task": delete_task, "bulk_reschedule": bulk_reschedule,
+    "complete_tasks": complete_tasks, "delete_tasks": delete_tasks, "reschedule_tasks": reschedule_tasks,
+    "show_task_list": show_task_list, "bulk_reschedule": bulk_reschedule,
     "stop_recurring": stop_recurring, "update_recurring": update_recurring,
     "get_schedule": get_schedule, "find_free_slots": find_free_slots, "get_stats": get_stats,
     "ask_user_choice": ask_user_choice,
@@ -397,12 +496,44 @@ def execute_tool(user, name: str, args: dict) -> dict:
         return {"ok": False, "error": (str(e) or type(e).__name__)[:200]}
 
 
+def prepare_confirm(user, name, args):
+    """Called when a confirmation is created. For delete_tasks, numbers are resolved NOW into task_ids, so a list
+    displayed in between cannot change the target. Returns (args, has_targets); no targets -> nothing to confirm."""
+    args = dict(args or {})
+    if name != "delete_tasks":
+        return args, True
+    ids, missing = _targets(user, args.get("numbers"), args.get("task_ids"))
+    ids = [i for i in ids if _own_task(user, i)]
+    for n in _int_list(args.get("missing_numbers")):
+        if n not in missing:
+            missing.append(n)
+    return {"task_ids": ids, "missing_numbers": missing}, bool(ids)
+
+
+def merge_confirm_args(a, b):
+    """Several delete_tasks calls in one response -> one confirmation."""
+    return {"task_ids": _int_list(a.get("task_ids")) + [i for i in _int_list(b.get("task_ids"))
+                                                        if i not in _int_list(a.get("task_ids"))],
+            "missing_numbers": _int_list(a.get("missing_numbers")) + [n for n in _int_list(b.get("missing_numbers"))
+                                                                      if n not in _int_list(a.get("missing_numbers"))]}
+
+
 def describe_action(name: str, args: dict, user) -> str:
     args = args or {}
     try:
-        if name == "delete_task":
-            t = _own_task(user, args.get("task_id"))
-            return f"למחוק את המשימה '{t.description}'?" if t else "למחוק את המשימה?"
+        if name == "delete_tasks":
+            if "task_ids" not in args:
+                args, _ok = prepare_confirm(user, name, args)
+            tasks = [t for t in (_own_task(user, i) for i in _int_list(args.get("task_ids"))) if t]
+            if not tasks:
+                return "למחוק את המשימות?"
+            from . import task_ui
+            head = "🗑️ למחוק את המשימה?" if len(tasks) == 1 else f"🗑️ למחוק {len(tasks)} משימות?"
+            lines = [head] + [f"• *{task_ui._clip(t.description)}*" for t in tasks]
+            miss = _int_list(args.get("missing_numbers"))
+            if miss:
+                lines.append("⚠️ לא מצאתי משימה מספר " + ", ".join(str(n) for n in miss) + " ברשימה")
+            return "\n".join(lines)
         if name == "stop_recurring":
             t = _own_task(user, args.get("pattern_id"), recurring=True)
             extra = " ולמחוק גם את המופעים הקרובים" if args.get("delete_instances") else ""
@@ -427,6 +558,7 @@ def _obj(props, required=None):
 
 _STR, _INT, _BOOL = "STRING", "INTEGER", "BOOLEAN"
 _DUE = "ISO 8601 local Israel time, e.g. 2026-12-15T10:00"
+_NUMBERS = "Positions in the task list last shown to the user, exactly as the user said them"
 
 TOOL_DECLARATIONS = [
     types.FunctionDeclaration(
@@ -456,14 +588,29 @@ TOOL_DECLARATIONS = [
                          "end_date": _s(_STR, "ISO date when the series ends")}, ["description", "pattern", "time"])),
     types.FunctionDeclaration(
         name="update_task",
-        description="Change a task's description and/or due date (also used to reschedule).",
-        parameters=_obj({"task_id": _s(_INT), "description": _s(_STR), "due": _s(_STR, _DUE)}, ["task_id"])),
+        description="Change ONE task's description and/or due date. Identify it by task_id or number (position in the list last shown).",
+        parameters=_obj({"task_id": _s(_INT), "number": _s(_INT, "Position in the list last shown to the user"),
+                         "description": _s(_STR), "due": _s(_STR, _DUE)})),
     types.FunctionDeclaration(
-        name="complete_task", description="Mark a task as done.",
-        parameters=_obj({"task_id": _s(_INT)}, ["task_id"])),
+        name="complete_tasks",
+        description="Mark one or more tasks as done in ONE call. Put every number the user said in `numbers`.",
+        parameters=_obj({"numbers": _s("ARRAY", _NUMBERS, items=_s(_INT)),
+                         "task_ids": _s("ARRAY", "Task ids (from tools or Recently touched tasks)", items=_s(_INT))})),
     types.FunctionDeclaration(
-        name="delete_task", description="Delete a task. Requires user confirmation.",
-        parameters=_obj({"task_id": _s(_INT)}, ["task_id"])),
+        name="delete_tasks",
+        description="Delete one or more tasks in ONE call. Requires user confirmation (asked automatically).",
+        parameters=_obj({"numbers": _s("ARRAY", _NUMBERS, items=_s(_INT)),
+                         "task_ids": _s("ARRAY", "Task ids", items=_s(_INT))})),
+    types.FunctionDeclaration(
+        name="reschedule_tasks",
+        description="Move one or more tasks to a new due date/time in ONE call.",
+        parameters=_obj({"numbers": _s("ARRAY", _NUMBERS, items=_s(_INT)),
+                         "task_ids": _s("ARRAY", "Task ids", items=_s(_INT)),
+                         "due": _s(_STR, _DUE)}, ["due"])),
+    types.FunctionDeclaration(
+        name="show_task_list",
+        description="Show the user their numbered task list. Ends the turn; the code renders the list. Never write a numbered list yourself.",
+        parameters=_obj({"filter": _s(_STR, "today, overdue, upcoming, no_date or all")}, ["filter"])),
     types.FunctionDeclaration(
         name="bulk_reschedule",
         description="Move all overdue or dateless tasks to the next full hour. Requires user confirmation.",
@@ -493,7 +640,7 @@ TOOL_DECLARATIONS = [
         parameters=_obj({})),
     types.FunctionDeclaration(
         name="ask_user_choice",
-        description="Show the user a list of options to pick from when the request is ambiguous. Ends the turn.",
+        description="Ask the user a question with tappable answers when the request is ambiguous: up to 3 short options become buttons, more become a list. Ends the turn.",
         parameters=_obj({"question": _s(_STR),
                          "options": _s("ARRAY", items=_obj({"id": _s(_STR), "title": _s(_STR, "Max 24 chars"),
                                                             "description": _s(_STR)}, ["id", "title"]))},

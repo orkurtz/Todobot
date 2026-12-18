@@ -363,7 +363,7 @@ def _send_response(whatsapp_service, user, response):
         whatsapp_service.send_message(user.phone_number, response)
 
 def process_interactive_message(message, user, whatsapp_service):
-    """Process interactive message (button reply)"""
+    """Process interactive message (button reply or list reply)"""
     try:
         interactive_data = message.get('interactive', {})
         reply_obj = interactive_data.get('button_reply') or interactive_data.get('list_reply') or {}
@@ -403,37 +403,20 @@ def process_reaction_message(message, user, whatsapp_service):
         
         task_id = int(msg_record.content)
         
-        # Get task details before completing
+        # Same receipt formatting as every other completion path
+        from ..services import agent_tools, task_ui
         task = Task.query.get(task_id)
+        res = agent_tools.execute_tool(user, "complete_tasks", {"task_ids": [task_id]})
+        reply = task_ui.build_receipt_reply(user.id, task_ui.events_from_result("complete_tasks", {}, res))
         
-        # Complete the task
-        success, result_msg = task_service.complete_task(task_id, user.id)
-        
-        if success:
-            # Build response with recurring info
-            response_text = f"✅ \"{task.description if task else 'משימה'}\" — בוצע! \u200f(#{task.id if task else '?'})"
-            
-            # Add recurring info if applicable
-            if task and task.parent_recurring_id:
-                pattern = task.get_recurring_pattern()
-                if pattern:
-                    pattern_desc = task_service._format_recurrence_pattern(pattern)
-                    response_text += f"\n🔄 חוזר: {pattern_desc}"
-                    # Show next occurrence date if available
-                    if pattern.due_date:
-                        import pytz as _pytz
-                        _israel_tz = _pytz.timezone('Asia/Jerusalem')
-                        next_local = pattern.due_date.replace(tzinfo=_pytz.UTC).astimezone(_israel_tz)
-                        response_text += f"\n📅 המופע הבא: {next_local.strftime('%d/%m %H:%M')} (יופיע ברשימה אוטומטית)"
-                    else:
-                        response_text += "\n📅 המופע הבא יופיע ברשימה אוטומטית בחצות"
-            
-            whatsapp_service.send_message(user.phone_number, response_text)
-        else:
-            whatsapp_service.send_message(
-                user.phone_number,
-                f"❌ לא הצלחתי להשלים: {result_msg}"
-            )
+        if res.get("ok") and task and task.parent_recurring_id:
+            pattern = task.get_recurring_pattern()
+            if pattern:
+                reply["text"] += f"\n\n🔄 חוזר: {task_service._format_recurrence_pattern(pattern)}"
+                if pattern.due_date:
+                    next_local = pattern.due_date.replace(tzinfo=pytz.UTC).astimezone(pytz.timezone('Asia/Jerusalem'))
+                    reply["text"] += f"\n📅 המופע הבא: {next_local.strftime('%d/%m %H:%M')}"
+        whatsapp_service.send_reply(user.phone_number, reply)
             
     except Exception as e:
         print(f"❌ Error processing reaction: {e}")
@@ -485,7 +468,8 @@ def handle_basic_commands(user_id, text):
 מדויקים: "31/10 בשעה 14:30" · "15/11/2025 ב-09:00"
 
 *3 · השלמה*
-• "סיימתי משימה 2" (מספר ברשימה)
+• "סיימתי משימה 2" (מספר ברשימה שהצגתי לך)
+• "5 ו-6 הושלמו" — כמה משימות בהודעה אחת
 • "סיימתי להתקשר לאמא" (לפי שם)
 • כתוב "פירוט" ואז 👍 על כל הודעת משימה
 
@@ -523,6 +507,7 @@ def handle_basic_commands(user_id, text):
 📝 *משימות*
 • "לקנות חלב מחר ב-17:00" — יצירה
 • "סיימתי משימה 2" — השלמה
+• "5 ו-6 הושלמו" — כמה בבת אחת
 • "מחק משימה 3" — מחיקה
 • "דחה משימה 1 למחר" — דחייה
 • "שנה משימה 2 להתקשר לרופא" — עריכה
@@ -552,6 +537,11 @@ def handle_basic_commands(user_id, text):
 
 📖 לרשימת *כל* הפקודות עם דוגמאות — כתוב *עזרה מלאה*"""
     
+    # "New task": ask what it is; the answer is handled like any message
+    elif text_lower in ['משימה חדשה', 'new task']:
+        from ..services import task_ui
+        return {"text": task_ui.NEW_TASK_TEXT}
+
     # Task list commands - Enhanced to catch natural language variations
     elif (text_lower in ['tasks', 'my tasks', 'list', '/tasks', 'המשימות שלי', 'רשימה','משימות','?'] or
           any(word in text_lower for word in ['what are my tasks', 'show me tasks', 'what tasks do i have',
@@ -638,58 +628,40 @@ def handle_daily_summary_command(user_id):
         return "❌ שגיאה ביצירת הסיכום היומי. נסה שוב."
 
 def handle_task_list_command(user_id):
-    """Handle task list command"""
+    """ONE message: numbered pending list (frozen numbering) + a menu to pick a task. Returns a Reply dict."""
     try:
         from ..app import task_service
-        tasks = task_service.get_user_tasks(user_id, status='pending', limit=20)
-        
-        if not tasks:
-            return "📋 רשימתך ריקה — כתוב לי מה אתה צריך לעשות ואני אוסיף מיד.\nלמשל: \"להתקשר לאמא מחר ב-15:00\""
-        
-        # UX IMPROVEMENT: Use separate messages for small lists (< 10 items)
-        if len(tasks) <= 5:
-             return handle_task_list_separate(user_id)
-             
-        response = f"📋 **המשימות הממתינות שלך ({len(tasks)}):**\n\n"
-        response += task_service.format_task_list(tasks)
-        response += "\n\n💡 לסיום משימה עם תגובה: כתוב 'פירוט', ואז הגב עם 👍 על כל הודעת משימה"
-        
-        return response
-        
+        from ..services import task_ui
+        tasks = task_service.get_user_tasks(user_id, status='pending', limit=50)
+        return task_ui.task_list_reply(user_id, tasks, "המשימות שלך")
     except Exception as e:
         print(f"❌ Error getting task list: {e}")
         return "❌ שגיאה בשליפת המשימות. נסה שוב."
 
 def handle_task_list_separate(user_id):
-    """Send each task as separate message for emoji reactions"""
+    """Each task as a separate message (👍 on a message completes it). Same numbering as the shown list."""
     try:
         from ..app import whatsapp_service, task_service
         from ..models.database import User
-        
+        from ..services import task_ui
+
         user = User.query.get(user_id)
-        tasks = task_service.get_user_tasks(user_id, status='pending', limit=20)
-        
+        tasks = task_service.get_user_tasks(user_id, status='pending', limit=task_ui.LIST_MAX)
+
         if not tasks:
-            return "📋 רשימתך ריקה — כתוב לי מה אתה צריך לעשות ואני אוסיף מיד."
-        
-        # Send header
-        whatsapp_service.send_message(
-            user.phone_number,
-            f"📋 המשימות שלך ({len(tasks)}):"
-        )
-        
-        # Send each task separately
+            return task_ui.task_list_reply(user_id, tasks)
+
+        task_ui.save_shown_list(user_id, [t.id for t in tasks])
+        whatsapp_service.send_message(user.phone_number, f"📋 *המשימות שלך ({len(tasks)}):*")
+
         for i, task in enumerate(tasks, 1):
-            msg = f"{i}. {task.description} [#{task.id}]"
-            
-            if task.due_date:
-                import pytz
-                israel_tz = pytz.timezone('Asia/Jerusalem')
-                local_time = task.due_date.replace(tzinfo=pytz.UTC).astimezone(israel_tz)
-                msg += f"\n\u200f📅 {local_time.strftime('%d/%m %H:%M')}"
-            
+            msg = f"{i}. {'🔄 ' if task.parent_recurring_id else ''}{task.description}"
+            line = task_ui.list_date_line(task.due_date)
+            if line:
+                msg += f"\n\u200f{line}"
+
             result = whatsapp_service.send_message(user.phone_number, msg)
-            
+
             # Store message ID mapping in Message table
             if result.get('success') and 'response' in result:
                 messages = result['response'].get('messages', [])
@@ -697,9 +669,9 @@ def handle_task_list_separate(user_id):
                     msg_id = messages[0].get('id')
                     if msg_id:
                         save_task_message_mapping(user_id, msg_id, task.id)
-        
-        return "💡 לסיום משימה עם תגובה: כתוב 'פירוט', ואז הגב עם 👍 על כל הודעת משימה"
-        
+
+        return "💡 לסיום משימה: הגב 👍 על ההודעה שלה, או כתוב למשל \"5 ו-6 הושלמו\""
+
     except Exception as e:
         print(f"❌ Error: {e}")
         return "❌ שגיאה בשליפת המשימות"
@@ -727,7 +699,7 @@ def handle_stats_command(user_id):
         from ..app import task_service
         stats = task_service.get_task_stats(user_id)
         
-        return f"""📊 **הסטטיסטיקות שלך:**
+        return f"""📊 *הסטטיסטיקות שלך:*
 
 📝 סה"כ משימות: {stats['total']}
 ⏳ ממתינות: {stats['pending']}
@@ -751,7 +723,7 @@ def handle_completed_tasks_command(user_id):
         if not tasks:
             return "✅ עדיין לא השלמת משימות — כתוב \"משימות\" לרשימה הפתוחה."
         
-        response = f"✅ **המשימות האחרונות שהושלמו ({len(tasks)}):**\n\n"
+        response = f"✅ *המשימות האחרונות שהושלמו ({len(tasks)}):*\n\n"
         response += task_service.format_task_list(tasks, show_due_date=False)
         response += f"\n\n🎉 עבודה מצוינת! השלמת {len(tasks)} משימות!"
         
@@ -770,7 +742,7 @@ def handle_recurring_patterns_command(user_id):
         if not patterns:
             return "📋 אין לך משימות חוזרות פעילות"
         
-        response = f"🔄 **המשימות החוזרות שלך ({len(patterns)}):**\n\n(הזמן בתבנית = המופע הבא)\n\n"
+        response = f"🔄 *המשימות החוזרות שלך ({len(patterns)}):*\n\n(הזמן בתבנית = המופע הבא)\n\n"
         for i, pattern in enumerate(patterns, 1):
             pattern_desc = task_service._format_recurrence_pattern(pattern)
             response += f"{i}. {pattern.description} - {pattern_desc} [#{pattern.id}]\n"
@@ -779,7 +751,7 @@ def handle_recurring_patterns_command(user_id):
                 response += f"   שעה: {lt.strftime('%H:%M')}\n"
             response += f"   נוצרו {pattern.recurring_instance_count} מופעים\n"
         
-        response += "\n💡 **לניהול:**"
+        response += "\n💡 *לניהול:*"
         response += "\n• 'עצור סדרה [מספר]' - עצור ומחק עתידיות"
         response += "\n• 'השלם סדרה [מספר]' - סיים ושמור קיימות"
         
@@ -928,25 +900,25 @@ def handle_calendar_settings_command(user_id):
         
         hashtag_status = "מופעל ✅" if user.calendar_sync_hashtag else "כבוי ❌"
         
-        message = f"""⚙️ **הגדרות סנכרון יומן**
+        message = f"""⚙️ *הגדרות סנכרון יומן*
 
-🎨 **צבע אירועים למשימות:** {color_display}
-#️⃣ **זיהוי סימן # בכותרת:** {hashtag_status}
+🎨 *צבע אירועים למשימות:* {color_display}
+#️⃣ *זיהוי סימן # בכותרת:* {hashtag_status}
 
-**איך זה עובד?**
+*איך זה עובד?*
 אירועים שיוצרים ב-Google Calendar עם הצבע שבחרת או עם # בכותרת יהפכו אוטומטית למשימות בבוט (תוך 10 דקות).
 
-**שינוי צבע:**
+*שינוי צבע:*
 כתוב "קבע צבע [מספר]" - למשל:
 • "קבע צבע 1" - Lavender
 • "קבע צבע 9" - Blueberry
 • "קבע צבע 11" - Tomato
 
-**זיהוי סימן #:**
+*זיהוי סימן #:*
 • "כבה #" - כיבוי זיהוי אוטומטי של #
 • "הפעל #" - הפעלה מחדש
 
-💡 **טיפ:** אם לא מגדיר צבע, רק אירועים עם # בכותרת יהפכו למשימות."""
+💡 *טיפ:* אם לא מגדיר צבע, רק אירועים עם # בכותרת יהפכו למשימות."""
         
         return message
         
@@ -1004,7 +976,7 @@ def handle_set_calendar_color_command(user_id, text):
         
         print(f"✅ User {user_id} set calendar color to {color_id}")
         
-        return f"""✅ **צבע עודכן בהצלחה!**
+        return f"""✅ *צבע עודכן בהצלחה!*
 
 🎨 צבע: {color_names.get(color_id, color_id)}
 
@@ -1037,7 +1009,7 @@ def handle_toggle_hashtag_command(user_id, text_lower):
             user.calendar_sync_hashtag = True
             db.session.commit()
             print(f"✅ User {user_id} enabled hashtag detection")
-            return """✅ **זיהוי # הופעל!**
+            return """✅ *זיהוי # הופעל!*
 
 #️⃣ אירועים עם סימן # בכותרת יהפכו אוטומטית למשימות.
 
@@ -1049,13 +1021,13 @@ def handle_toggle_hashtag_command(user_id, text_lower):
             print(f"✅ User {user_id} disabled hashtag detection")
             
             if user.calendar_sync_color:
-                return f"""✅ **זיהוי # כובה**
+                return f"""✅ *זיהוי # כובה*
 
 #️⃣ אירועים עם # לא יהפכו יותר למשימות אוטומטית.
 
 💡 רק אירועים בצבע {user.calendar_sync_color} יהפכו למשימות."""
             else:
-                return """⚠️ **זיהוי # כובה**
+                return """⚠️ *זיהוי # כובה*
 
 #️⃣ אירועים עם # לא יהפכו יותר למשימות אוטומטית.
 

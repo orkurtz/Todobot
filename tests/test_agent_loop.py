@@ -37,7 +37,7 @@ class FakeClient:
 
 class FakeTools:
     TOOL_DECLARATIONS = []
-    CONFIRM_TOOLS = {"delete_task", "bulk_reschedule", "stop_recurring"}
+    CONFIRM_TOOLS = {"delete_tasks", "bulk_reschedule", "stop_recurring"}
 
     def __init__(self):
         self.executed = []
@@ -46,9 +46,21 @@ class FakeTools:
         self.executed.append((name, args))
         if name == "list_tasks":
             return {"ok": True, "task_ids": [5, 3]}
-        if name == "delete_task":
+        if name == "delete_tasks":
             return {"ok": True, "message": "נמחק", "task_ids": [3]}
+        if name == "create_task":
+            return {"ok": True, "task": {"id": 9, "description": "לקנות חלב", "due": None}, "task_ids": [9]}
+        if name == "complete_tasks":
+            return {"ok": True, "items": [{"status": "ok", "id": 5, "description": "משימה חמש", "due": None},
+                                          {"status": "ok", "id": 6, "description": "משימה שש", "due": None}],
+                    "missing": [], "missing_ids": [], "task_ids": [5, 6]}
         return {"ok": True}
+
+    def prepare_confirm(self, user, name, args):
+        return {"task_ids": list(args.get("task_ids") or []), "missing_numbers": []}, True
+
+    def merge_confirm_args(self, a, b):
+        return {"task_ids": a["task_ids"] + b["task_ids"], "missing_numbers": []}
 
     def describe_action(self, name, args, user):
         return f"למחוק {args}?"
@@ -63,7 +75,7 @@ def setup(app, user, monkeypatch):
 
     def install(script):
         client = FakeClient(script)
-        fake_ai = SimpleNamespace(client=client, agent_model="m", is_over_budget=lambda uid: False,
+        fake_ai = SimpleNamespace(client=client, agent_model="m", fast_model="m", is_over_budget=lambda uid: False,
                                   _log_usage=lambda *a, **k: None)
         monkeypatch.setattr(app_module, "ai_service", fake_ai)
         return client
@@ -88,17 +100,17 @@ def test_tool_call_then_answer_and_working_set(setup):
 
 
 def test_confirm_flow_and_cancel(setup):
-    setup.install([FakeResponse(calls=[("delete_task", {"task_id": 3})])])
+    setup.install([FakeResponse(calls=[("delete_tasks", {"task_ids": [3]})])])
     reply = agent_service.handle_user_input(setup.user, text="מחק 3")
     assert [b["title"] for b in reply["buttons"]] == ["✅ אישור", "❌ ביטול"]
     assert setup.tools.executed == []  # not executed yet
     confirm_id, cancel_id = (b["id"] for b in reply["buttons"])
     out = handle_button_click(setup.user.id, confirm_id)
     assert out["text"].startswith("✅ בוצע")
-    assert setup.tools.executed == [("delete_task", {"task_id": 3})]
+    assert setup.tools.executed == [("delete_tasks", {"task_ids": [3], "missing_numbers": []})]
     assert handle_button_click(setup.user.id, confirm_id)["text"] == agent_service.EXPIRED_TEXT  # no double run
 
-    setup.install([FakeResponse(calls=[("delete_task", {"task_id": 4})])])
+    setup.install([FakeResponse(calls=[("delete_tasks", {"task_ids": [4]})])])
     reply = agent_service.handle_user_input(setup.user, text="מחק 4")
     cid = reply["buttons"][1]["id"]
     assert handle_button_click(setup.user.id, cid)["text"] == "בוטל 👍"
@@ -107,7 +119,7 @@ def test_confirm_flow_and_cancel(setup):
 
 
 def test_confirm_wrong_user(setup):
-    setup.install([FakeResponse(calls=[("delete_task", {"task_id": 3})])])
+    setup.install([FakeResponse(calls=[("delete_tasks", {"task_ids": [3]})])])
     reply = agent_service.handle_user_input(setup.user, text="מחק 3")
     assert handle_button_click(setup.user.id + 99, reply["buttons"][0]["id"])["text"] == agent_service.EXPIRED_TEXT
 
@@ -126,8 +138,24 @@ def test_ask_user_choice_list_and_selection(setup):
     assert "מחק את הפגישה" in last_user_text and "[בחירה] שניה (id=8)" in last_user_text
 
 
+def test_short_choice_becomes_buttons(setup):
+    opts = [{"id": "yes", "title": "כן"}, {"id": "no", "title": "לא"}]
+    client = setup.install([FakeResponse(calls=[("ask_user_choice", {"question": "להוסיף ליומן?", "options": opts})]),
+                            FakeResponse(text="סגור")])
+    reply = agent_service.handle_user_input(setup.user, text="פגישה מחר")
+    assert "list" not in reply and [b["title"] for b in reply["buttons"]] == ["כן", "לא"]
+    assert handle_button_click(setup.user.id, reply["buttons"][0]["id"])["text"] == "סגור"
+    assert "[בחירה] כן (id=yes)" in client.calls[1][-1].parts[0].text
+
+
+def test_duplicate_choice_titles_stay_a_list(setup):
+    opts = [{"id": "1", "title": "פגישה"}, {"id": "2", "title": "פגישה"}]
+    setup.install([FakeResponse(calls=[("ask_user_choice", {"question": "איזו?", "options": opts})])])
+    assert "list" in agent_service.handle_user_input(setup.user, text="מחק פגישה")
+
+
 def test_expired_pending(setup, monkeypatch):
-    setup.install([FakeResponse(calls=[("delete_task", {"task_id": 3})])])
+    setup.install([FakeResponse(calls=[("delete_tasks", {"task_ids": [3]})])])
     reply = agent_service.handle_user_input(setup.user, text="מחק 3")
     t = time.time()
     monkeypatch.setattr(time, "time", lambda: t + 16 * 60)
@@ -214,3 +242,53 @@ def test_agent_switches_to_fast_model_when_busy(monkeypatch):
     reply = svc._run_agent(SimpleNamespace(id=1), text='היי')
     assert reply['text'] == 'שלום'
     assert calls == ['agent-m', 'fast-m']
+
+
+def test_receipt_names_the_task_and_model_text_dropped(setup):
+    setup.install([FakeResponse(calls=[("create_task", {"description": "לקנות חלב"})]), FakeResponse(text="סגור, הוספתי")])
+    reply = agent_service.handle_user_input(setup.user, text="תוסיף חלב")
+    assert "📝 נוצרה: *לקנות חלב*" in reply["text"] and "סגור" not in reply["text"]
+    assert [b["id"] for b in reply["buttons"]] == ["task:hour:9", "task:tomorrow:9", "task:nodate:9"]  # no date: asks when
+
+
+def test_model_question_kept_after_receipt(setup):
+    setup.install([FakeResponse(calls=[("complete_tasks", {"numbers": [5, 6]})]), FakeResponse(text="לסמן עוד משהו?")])
+    reply = agent_service.handle_user_input(setup.user, text="5 ו-6 סיימתי, יש עוד")
+    assert "✅ הושלמו 2 משימות:" in reply["text"] and "• *משימה חמש*" in reply["text"]
+    assert reply["text"].endswith("לסמן עוד משהו?")
+    assert reply["buttons"][0]["id"].startswith("undo:")
+
+
+def test_model_fails_after_tools_returns_receipts(setup):
+    setup.install([FakeResponse(calls=[("create_task", {"description": "לקנות חלב"})]), RuntimeError("503")])
+    reply = agent_service.handle_user_input(setup.user, text="תוסיף חלב")
+    assert "📝 נוצרה: *לקנות חלב*" in reply["text"] and reply["text"] != agent_service.PARTIAL_TEXT
+
+
+def test_mutation_and_confirm_in_same_response(setup):
+    setup.install([FakeResponse(calls=[("create_task", {"description": "x"}), ("delete_tasks", {"task_ids": [3]}),
+                                       ("delete_tasks", {"task_ids": [4]})])])
+    reply = agent_service.handle_user_input(setup.user, text="הוסף ומחק")
+    assert [n for n, _ in setup.tools.executed] == ["create_task"]  # delete waits for confirmation
+    assert reply["text"].startswith("📝 נוצרה: *לקנות חלב*") and "למחוק" in reply["text"]
+    out = handle_button_click(setup.user.id, reply["buttons"][0]["id"])
+    assert setup.tools.executed[-1] == ("delete_tasks", {"task_ids": [3, 4], "missing_numbers": []})  # merged into one
+    assert out["text"].startswith("✅ בוצע")
+
+
+def test_shown_list_in_prompt_is_frozen_numbering(setup):
+    from src.models.database import db, Task
+    from src.services import task_ui
+    ids = []
+    for d in ("a", "b", "c"):
+        t = Task(user_id=setup.user.id, description=d, status="pending")
+        db.session.add(t)
+        db.session.commit()
+        ids.append(t.id)
+    task_ui.save_shown_list(setup.user.id, ids)
+    t = db.session.get(Task, ids[1])
+    t.status = "completed"
+    db.session.commit()
+    prompt = agent_service._build_system_prompt(setup.user)
+    assert "Task list last shown to the user" in prompt and f"2) #{ids[1]} b" in prompt and "[already done]" in prompt
+    assert "Recently touched tasks" in prompt

@@ -432,6 +432,8 @@ class CalendarService:
                 }
             
             event['summary'] = task.description
+            if task.status == 'pending' and event.get('colorId') == '8':
+                event.pop('colorId')  # reopened task: drop the gray 'completed' colour
             
             # Update the event
             updated_event = service.events().update(

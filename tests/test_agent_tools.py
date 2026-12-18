@@ -38,12 +38,13 @@ def user2(app):
 def test_declarations_construct():
     names = {d.name for d in at.TOOL_DECLARATIONS}
     assert at.CONFIRM_TOOLS <= names
-    assert "ask_user_choice" in names and len(names) == len(at.TOOL_DECLARATIONS) == 14
+    assert "ask_user_choice" in names and len(names) == len(at.TOOL_DECLARATIONS) == 16
+    assert {"complete_tasks", "delete_tasks", "reschedule_tasks", "show_task_list"} <= names
 
 
 def test_unknown_tool_and_bad_args(user):
     assert at.execute_tool(user, "nope", {}) == {"ok": False, "error": "unknown tool"}
-    r = at.execute_tool(user, "complete_task", {"bogus": 1})
+    r = at.execute_tool(user, "complete_tasks", {"bogus": 1})
     assert r["ok"] is False
 
 
@@ -87,7 +88,7 @@ def test_update_and_complete(user):
     assert r["ok"], r
     db.session.refresh(t)
     assert t.description == "new" and t.due_date == _utc(_tomorrow(15))
-    assert at.execute_tool(user, "complete_task", {"task_id": t.id})["ok"]
+    assert at.execute_tool(user, "complete_tasks", {"task_ids": [t.id]})["ok"]
     db.session.refresh(t)
     assert t.status == "completed"
     assert at.execute_tool(user, "list_tasks", {"filter": "completed"})["task_ids"] == [t.id]
@@ -95,19 +96,50 @@ def test_update_and_complete(user):
 
 def test_delete_and_describe(user):
     t = _add(user, "ללכת לרופא")
-    assert at.describe_action("delete_task", {"task_id": t.id}, user) == "למחוק את המשימה 'ללכת לרופא'?"
-    assert at.execute_tool(user, "delete_task", {"task_id": t.id})["ok"]
+    u = _add(user, "לקנות חלב")
+    args, has = at.prepare_confirm(user, "delete_tasks", {"task_ids": [t.id, u.id, 99999]})
+    assert has and args["task_ids"] == [t.id, u.id]  # ids not owned/nonexistent are dropped
+    text = at.describe_action("delete_tasks", args, user)
+    assert text.splitlines() == ["🗑️ למחוק 2 משימות?", "• *ללכת לרופא*", "• *לקנות חלב*"]
+    r = at.execute_tool(user, "delete_tasks", args)
+    assert r["ok"] and [i["status"] for i in r["items"]] == ["ok", "ok"]
     assert db.session.get(Task, t.id) is None
+
+
+def test_numbers_resolved_before_mutation_and_unresolved_reported(user):
+    ts = [_add(user, f"t{i}", datetime.utcnow() + timedelta(hours=i + 1)) for i in range(3)]
+    from src.services import task_ui
+    task_ui.save_shown_list(user.id, [t.id for t in ts])
+    r = at.execute_tool(user, "complete_tasks", {"numbers": [1, 2, 2, 9]})
+    assert [i["id"] for i in r["items"]] == [ts[0].id, ts[1].id] and r["missing"] == [9]
+    r = at.execute_tool(user, "reschedule_tasks", {"numbers": [1, 3], "due": _tomorrow(15).strftime('%Y-%m-%dT%H:%M')})
+    assert [i["status"] for i in r["items"]] == ["already", "ok"]  # task 1 was completed above
+    db.session.refresh(ts[2])
+    assert ts[2].due_date == _utc(_tomorrow(15))
+    r = at.execute_tool(user, "update_task", {"number": 3, "description": "renamed"})
+    assert r["ok"] and r["task"]["description"] == "renamed"
+
+
+def test_show_task_list_tool_saves_numbering(user):
+    a = _add(user, "late", datetime.utcnow() - timedelta(hours=2))
+    _add(user, "dateless")
+    r = at.execute_tool(user, "show_task_list", {"filter": "overdue"})
+    assert r["ok"] and "1. late" in r["reply"]["text"] and r["task_ids"] == [a.id]
+    from src.services import task_ui
+    assert task_ui.get_shown_list(user.id) == [a.id]
+    assert not at.execute_tool(user, "show_task_list", {"filter": "bogus"})["ok"]
 
 
 def test_ownership(user, user2):
     t = _add(user, "private")
-    for name, args in [("delete_task", {"task_id": t.id}), ("complete_task", {"task_id": t.id}),
-                       ("update_task", {"task_id": t.id, "description": "x"}),
-                       ("stop_recurring", {"pattern_id": t.id})]:
+    for name, args in [("update_task", {"task_id": t.id, "description": "x"}), ("stop_recurring", {"pattern_id": t.id})]:
+        assert at.execute_tool(user2, name, args) == {"ok": False, "error": "not found"}, name
+    for name, args in [("delete_tasks", {"task_ids": [t.id]}), ("complete_tasks", {"task_ids": [t.id]}),
+                       ("reschedule_tasks", {"task_ids": [t.id], "due": "2030-01-01T10:00"})]:
         r = at.execute_tool(user2, name, args)
-        assert r == {"ok": False, "error": "not found"}, name
-    assert db.session.get(Task, t.id) is not None
+        assert r["ok"] is False and r["items"] == [] and r["missing_ids"] == [t.id], name
+    assert at.prepare_confirm(user2, "delete_tasks", {"task_ids": [t.id]})[1] is False
+    assert db.session.get(Task, t.id) is not None and db.session.get(Task, t.id).status == "pending"
     assert at.execute_tool(user2, "list_tasks", {"filter": "all"})["task_ids"] == []
 
 
