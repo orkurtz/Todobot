@@ -15,7 +15,8 @@ from . import state_store
 IL = pytz.timezone('Asia/Jerusalem')
 SHOWN_TTL = 24 * 3600
 UNDO_TTL = 24 * 3600
-LIST_MAX = 20
+LIST_MAX = 100  # tasks in one list message (long text is split by the sender)
+MENU_PAGE = 8  # WhatsApp allows 10 menu rows: 8 tasks + "more" + "all"
 FOOTER = 'אפשר לכתוב למשל: "5 ו-6 הושלמו"'
 EMPTY_TEXT = "📋 אין לך משימות פתוחות 🎉\nכתוב לי מה לעשות, למשל: \"להתקשר לאמא מחר ב-15:00\""
 
@@ -133,22 +134,64 @@ def task_list_reply(user_id, tasks, title="המשימות שלך", total=None, s
     total = total if total is not None else len(tasks)
     lines = [f"📋 *{title} ({total}):*", ""]
     for i, t in enumerate(shown, 1):
-        lines.append(f"{i}. {'🔄 ' if t.parent_recurring_id else ''}{_clip(t.description, 100)}")
+        lines.append(f"{i}. {'🔄 ' if t.parent_recurring_id else ''}{_clip(t.description)}")
         dl = list_date_line(t.due_date)
         if dl:
             lines.append(dl)
+        lines.append("")  # blank line between tasks
     if total > len(shown):
-        lines.append(f"\n… ועוד {total - len(shown)} משימות")
-    lines += ["", FOOTER]
+        lines += [f"… ועוד {total - len(shown)} משימות", ""]
+    lines.append(FOOTER)
     return {
         "text": "\n".join(lines),
-        "list": {"button": "בחר משימה", "rows": [
-            _row(t) for t in shown[:10]]},
+        "list": {"button": "בחר משימה", "rows": _menu_rows(list(enumerate(shown, 1)), 0)},
     }
 
 
-def _row(t):
-    row = {"id": f"task:menu:{t.id}", "title": _clip(t.description, 24)}
+def _menu_rows(numbered, page):
+    """One menu page of (number, task) pairs, plus rows for the next page and for acting on all of them."""
+    pages = max(1, -(-len(numbered) // MENU_PAGE))
+    page = page if 0 <= page < pages else 0
+    rows = [_row(n, t) for n, t in numbered[page * MENU_PAGE:(page + 1) * MENU_PAGE]]
+    if pages > 1:
+        last = page == pages - 1
+        rows.append({"id": f"task:page:{0 if last else page + 1}", "title": "⏮️ חזרה להתחלה" if last else "➡️ עוד משימות",
+                     "description": f"עמוד {page + 1} מתוך {pages}"})
+    if len(numbered) > 1:
+        rows.append({"id": "task:all:0", "title": "☑️ בחירת הכול", "description": f"כל {len(numbered)} המשימות ברשימה"})
+    return rows
+
+
+def shown_pending(user_id):
+    """(number, task) pairs of the shown list that are still open; numbers stay frozen."""
+    from ..models.database import Task
+    ids = get_shown_list(user_id)
+    if ids is None:
+        ids = _snapshot(user_id)
+    rows = {t.id: t for t in Task.query.filter(Task.id.in_(ids), Task.user_id == user_id,
+                                               Task.status == 'pending').all()} if ids else {}
+    return [(n, rows[i]) for n, i in enumerate(ids, 1) if i in rows]
+
+
+def menu_page_reply(user_id, page):
+    numbered = shown_pending(user_id)
+    if not numbered:
+        return {"text": EMPTY_TEXT}
+    return {"text": "📋 בחר משימה מהרשימה:", "list": {"button": "בחר משימה", "rows": _menu_rows(numbered, page)}}
+
+
+def select_all_reply(user_id):
+    count = len(shown_pending(user_id))
+    if not count:
+        return {"text": EMPTY_TEXT}
+    return {"text": f"☑️ נבחרו כל המשימות ברשימה ({count}). מה לעשות?",
+            "buttons": [{"id": "task:alldone:0", "title": "✅ סמן הכול כבוצע"},
+                        {"id": "task:alldelete:0", "title": "🗑️ מחק הכול"},
+                        {"id": "tasks", "title": "📋 חזרה לרשימה"}]}
+
+
+def _row(n, t):
+    row = {"id": f"task:menu:{t.id}", "title": _clip(f"{n}. {t.description}", 24)}
     dl = list_date_line(t.due_date)
     if dl:
         row["description"] = dl[:72]

@@ -632,7 +632,7 @@ def handle_task_list_command(user_id):
     try:
         from ..app import task_service
         from ..services import task_ui
-        tasks = task_service.get_user_tasks(user_id, status='pending', limit=50)
+        tasks = task_service.get_user_tasks(user_id, status='pending', limit=task_ui.LIST_MAX)
         return task_ui.task_list_reply(user_id, tasks, "המשימות שלך")
     except Exception as e:
         print(f"❌ Error getting task list: {e}")

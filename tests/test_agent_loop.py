@@ -192,9 +192,9 @@ def test_help_list_for_agent_users(setup):
 
 
 def test_voice_through_agent(setup):
-    client = setup.install([FakeResponse(text="הוספתי")])
+    client = setup.install([FakeResponse(text="שמעתי אותך")])
     reply = agent_service.handle_user_input(setup.user, audio=b"abc", mime_type="audio/ogg; codecs=opus")
-    assert reply["text"] == "הוספתי"
+    assert reply["text"] == "שמעתי אותך"
     assert client.calls[0][-1].parts[0].inline_data.mime_type == "audio/ogg"
 
 
@@ -292,3 +292,34 @@ def test_shown_list_in_prompt_is_frozen_numbering(setup):
     prompt = agent_service._build_system_prompt(setup.user)
     assert "Task list last shown to the user" in prompt and f"2) #{ids[1]} b" in prompt and "[already done]" in prompt
     assert "Recently touched tasks" in prompt
+
+
+def test_fake_receipt_is_not_sent_and_tool_runs(setup):
+    """The model copied a receipt instead of calling create_task: ask it again, the task must really be created."""
+    client = setup.install([FakeResponse(text="📝 נוצרה: *לקנות חלב*\n📅 ללא תאריך"),
+                            FakeResponse(calls=[("create_task", {"description": "לקנות חלב"})]), FakeResponse(text="")])
+    reply = agent_service.handle_user_input(setup.user, text="לקנות חלב")
+    assert setup.tools.executed == [("create_task", {"description": "לקנות חלב"})]
+    assert reply["text"].startswith("📝 נוצרה: *לקנות חלב*") and len(client.calls) == 3
+
+
+@pytest.mark.parametrize("fake", ["📝 נוצרה: *לקנות חלב*", "[system receipt] 🗑️ נמחקה: *חלב*",
+                                  "✅ הושלמו 2 משימות:\n• *א*", "הוספתי את לקנות חלב"])
+def test_repeated_fake_receipt_becomes_honest_failure(setup, fake):
+    setup.install([FakeResponse(text=fake), FakeResponse(text=fake)])
+    reply = agent_service.handle_user_input(setup.user, text="לקנות חלב")
+    assert reply == {"text": agent_service.NOT_DONE_TEXT} and setup.tools.executed == []
+
+
+def test_truthful_answer_about_the_past_is_kept(setup):
+    ans = "המשימה לקנות חלב הושלמה אתמול"
+    setup.install([FakeResponse(text=ans), FakeResponse(text=ans)])
+    assert agent_service.handle_user_input(setup.user, text="מה עם החלב")["text"] == ans
+
+
+def test_receipts_are_marked_in_history(setup):
+    setup.install([FakeResponse(calls=[("create_task", {"description": "לקנות חלב"})]), FakeResponse(text="")])
+    agent_service.handle_user_input(setup.user, text="לקנות חלב")
+    client = setup.install([FakeResponse(text="שלום!")])
+    agent_service.handle_user_input(setup.user, text="היי")
+    assert client.calls[0][1].parts[0].text.startswith(agent_service.RECEIPT_MARK)

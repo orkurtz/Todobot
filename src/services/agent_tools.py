@@ -534,6 +534,8 @@ def describe_action(name: str, args: dict, user) -> str:
             if miss:
                 lines.append("⚠️ לא מצאתי משימה מספר " + ", ".join(str(n) for n in miss) + " ברשימה")
             return "\n".join(lines)
+        if name == "complete_tasks":
+            return f"✅ לסמן {len(_int_list(args.get('task_ids')))} משימות כבוצעו?"
         if name == "stop_recurring":
             t = _own_task(user, args.get("pattern_id"), recurring=True)
             extra = " ולמחוק גם את המופעים הקרובים" if args.get("delete_instances") else ""

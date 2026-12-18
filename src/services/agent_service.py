@@ -244,6 +244,7 @@ HISTORY_ROWS = 5  # rows of (user, bot) = 10 turns
 OVER_BUDGET_TEXT = "הגעת למכסת השימוש היומית שלי 🙏 נמשיך מחר. בינתיים אפשר לכתוב *משימות* לרשימה."
 GAVE_UP_TEXT = "לא הצלחתי להשלים, נסה לנסח אחרת"
 EXPIRED_TEXT = "הבקשה פגה, שלח שוב"
+NOT_DONE_TEXT = "⚠️ לא ביצעתי את הפעולה, שום דבר לא השתנה. אפשר לשלוח שוב?"
 PARTIAL_TEXT = "ביצעתי את הפעולה, אבל משהו השתבש בניסוח התשובה. כתוב *משימות* כדי לבדוק 🙏"
 MULTI_DONE_EXAMPLE = "5 ו-6 הושלמו"  # shown in help only: tapping it explains instead of completing
 HELP_COMMANDS = {'help', '/help', 'תפריט', 'עזרה'}
@@ -259,6 +260,9 @@ SCOPE (strict)
 - You are NOT a general chatbot. For anything outside this scope (news, trivia, coding, advice, chit-chat beyond a greeting) reply with ONE friendly Hebrew line saying it is outside what you do, plus one example of what you can do, e.g. "אני מתמחה בניהול משימות ותזכורות - למשל: \\"תזכיר לי מחר ב-9 להתקשר לרופא\\"". Do not answer the off-scope question.
 
 RULES
+- Only a tool call changes anything. Never write that a task was created, completed, moved or deleted unless you called the tool in THIS turn. Lines marked [system receipt] in the history were written by the system after a real tool call: never write such a line yourself.
+- A bare phrase describing something to do ("לקנות חלב") is a NEW task: call create_task, even if a similar task appeared earlier.
+- When the user names a task and nothing found clearly matches, say in one short line that there is no such task. Never offer a menu of unrelated tasks.
 - Never invent task ids or pattern ids. Get ids from find_tasks / list_tasks or from "Recently touched tasks" below.
 - Numbers the user says ("משימה 3", "5 ו-6", "the second one") refer to the "Task list last shown to the user" below. The numbering is frozen: it never changes after completing/deleting/creating. Pass ALL the numbers the user said in `numbers` of ONE call (complete_tasks / delete_tasks / reschedule_tasks); never call per number. A count ("סיימתי 2 משימות") is NOT a list number: ask which ones with ask_user_choice.
 - To show the user a list call show_task_list. Never write a numbered list yourself.
@@ -390,6 +394,19 @@ def _build_system_prompt(user) -> str:
 
 
 # --- history -----------------------------------------------------------------
+RECEIPT_MARK = "[system receipt]"
+# Text in the exact shape of our receipts, or a first-person "I did it"
+_RECEIPT_RE = re.compile(
+    r'^[^\w\n]*(?:system receipt\]'
+    r'|(?:נוצרה|נוצרו|הושלמה|הושלמו|נדחתה|נדחו|עודכנה|עודכנו|נמחקה|נמחקו|הסימון בוטל|המשימה החוזרת נעצרה)[^:\n]{0,20}:'
+    r'|(?:יצרתי|הוספתי|סימנתי|השלמתי|מחקתי|דחיתי|הזזתי|עדכנתי|רשמתי|קבעתי)\b)', re.M)
+# "המשימה X נוצרה": may also be a truthful answer about the past, so it is only questioned, never blocked
+_MAYBE_CLAIM_RE = re.compile(
+    r'(?:המשימה|המשימות|משימה)\b[^\n]{0,120}\b(?:נוצרה|נוצרו|נוספה|נוספו|הושלמה|הושלמו|סומנה|סומנו|נמחקה|נמחקו|נדחתה|נדחו|עודכנה|עודכנו)\b')
+CLAIM_NUDGE = ("[system] No task was changed in this turn. If the user's last message asks to create, complete, move, "
+               "update or delete a task, call the right tool now. Otherwise answer without claiming an action.")
+
+
 def _history_contents(user_id):
     from google.genai import types
     from ..models.database import Message
@@ -403,6 +420,8 @@ def _history_contents(user_id):
         if u:
             contents.append(types.Content(role="user", parts=[types.Part.from_text(text=u)]))
         if a:
+            if _RECEIPT_RE.search(a):
+                a = f"{RECEIPT_MARK} {a}"  # the model must not learn to write receipts instead of calling tools
             contents.append(types.Content(role="model", parts=[types.Part.from_text(text=a)]))
     return contents
 
@@ -508,6 +527,7 @@ def _run_agent(user, text=None, audio=None, wamid=None):
     seen_ids = []
     events = []  # receipts for every mutating tool that ran this turn
     read_only = False
+    nudged = False
     acted = False  # once a tool ran, never let the caller fall back to the old pipeline (would act twice)
     model = ai_service.agent_model
     for _ in range(MAX_ROUNDS):
@@ -537,8 +557,19 @@ def _run_agent(user, text=None, audio=None, wamid=None):
         ai_service._log_usage(response, user.id, model)
 
         calls = response.function_calls
+        print(f"🛠️ agent user={user.id} tools={[c.name for c in calls or []]}")  # names only, no content
         if not calls:
             final = (getattr(response, 'text', None) or "").strip()
+            if not events and final:
+                fake = bool(_RECEIPT_RE.search(final))
+                if not nudged and (fake or _MAYBE_CLAIM_RE.search(final)):
+                    print(f"⚠️ agent user={user.id} claimed an action without a tool call, asking again")
+                    nudged = True
+                    contents.append(response.candidates[0].content)
+                    contents.append(types.Content(role="user", parts=[types.Part.from_text(text=CLAIM_NUDGE)]))
+                    continue
+                if fake:
+                    final = NOT_DONE_TEXT
             reply = _final_reply(user.id, events, final, read_only)
             break
 
@@ -646,9 +677,19 @@ def _tomorrow_due(task):
 
 
 def _task_action(user_id, action, raw_id):
-    """task:menu|done|hour|tomorrow|nodate|delete:<id>. Ownership-checked, safe on double tap, never raises on bad ids."""
+    """task:menu|done|hour|tomorrow|nodate|delete:<id>, task:page:<n>, task:all|alldone|alldelete:0. Ownership-checked, safe on double tap, never raises on bad ids."""
     from ..models.database import Task, User
     tid = _int(raw_id)
+    if action == "page":
+        return task_ui.menu_page_reply(user_id, tid or 0)
+    if action == "all":
+        return task_ui.select_all_reply(user_id)
+    if action in ("alldone", "alldelete"):  # always confirmed; the ids are frozen now
+        ids = [t.id for _n, t in task_ui.shown_pending(user_id)]
+        owner = User.query.get(user_id)
+        if not ids or not owner:
+            return {"text": task_ui.EMPTY_TEXT}
+        return _confirm_reply(owner, "complete_tasks" if action == "alldone" else "delete_tasks", {"task_ids": ids})
     task = Task.query.filter_by(id=tid, user_id=user_id).first() if tid and 0 < tid < 2 ** 31 else None
     user = User.query.get(user_id)
     if not task or task.is_recurring or not user:

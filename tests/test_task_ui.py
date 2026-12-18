@@ -287,3 +287,38 @@ def test_fast_path_count_is_not_a_number():
     assert task_ui.parse_fast_complete("סיימתי 2 משימות") is None
     assert task_ui.parse_fast_complete("2 משימות הושלמו") is None
     assert task_ui.parse_fast_complete("סיימתי משימות 5 ו-6") == [5, 6]
+
+
+# ------------------------------------------------------------------ full list, menu pages, select all
+def _many(user, n):
+    for i in range(n):
+        db.session.add(Task(user_id=user.id, description=f"פריט {i + 1}", status="pending"))
+    db.session.commit()
+
+
+def test_full_list_is_spaced_and_menu_pages_reach_every_task(user):
+    _many(user, 25)
+    reply = handle_basic_commands(user.id, "?")
+    assert "\n25. " in reply["text"] and "ועוד" not in reply["text"]
+    assert "\n\n2. " in reply["text"] and "\n\n\n" not in reply["text"]
+    seen, rows = [], reply["list"]["rows"]
+    for _ in range(4):
+        assert len(rows) <= 10 and all(len(r["title"]) <= 24 for r in rows)
+        seen += [r["id"] for r in rows if r["id"].startswith("task:menu:")]
+        nxt = next(r["id"] for r in rows if r["id"].startswith("task:page:"))
+        rows = handle_button_click(user.id, nxt)["list"]["rows"]
+    assert len(seen) == len(set(seen)) == 25 and nxt == "task:page:0"
+
+
+@pytest.mark.parametrize("action", ["alldone", "alldelete"])
+def test_select_all_asks_then_acts_only_on_own_tasks(user, user2, action):
+    _many(user, 12)
+    _many(user2, 1)
+    reply = handle_basic_commands(user.id, "?")
+    assert reply["list"]["rows"][-1]["id"] == "task:all:0"
+    assert f"task:{action}:0" in [b["id"] for b in handle_button_click(user.id, "task:all:0")["buttons"]]
+    ask = handle_button_click(user.id, f"task:{action}:0")
+    assert "12 משימות" in ask["text"] and Task.query.filter_by(status="pending").count() == 13
+    done = handle_button_click(user.id, ask["buttons"][0]["id"])
+    assert "12 משימות" in done["text"]
+    assert [t.user_id for t in Task.query.filter_by(status="pending").all()] == [user2.id]
