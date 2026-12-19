@@ -52,8 +52,8 @@ def test_list_reply_shape_and_frozen_list(user):
     by_pos = _seven(user)
     reply = handle_basic_commands(user.id, "?")
     text = reply["text"]
-    assert text.startswith("📋 *המשימות שלך (7):*") and "[#" not in text and "**" not in text
-    assert "1. משימה 7" in text and text.rstrip().endswith('אפשר לכתוב למשל: "5 ו-6 הושלמו"')
+    assert text.startswith("📋 *המשימות שלך (7):*") and "**" not in text
+    assert f"1. משימה 7 [#{by_pos[0].id}]" in text and text.endswith(task_ui.write_hint([1, 2]))
     rows = reply["list"]["rows"]
     assert reply["list"]["button"] == "בחר משימה" and len(rows) <= 10
     assert rows[0]["id"] == f"task:menu:{by_pos[0].id}" and all(len(r["title"]) <= 24 for r in rows)
@@ -105,11 +105,10 @@ def test_resolve_number_ownership_and_id_fallback(user, user2):
     assert task_ui.resolve_number(user2.id, 1) is None
 
 
-def test_recurring_pattern_and_completed_lists_do_not_overwrite(user, task_service):
+def test_completed_list_does_not_overwrite(user, task_service):
     by_pos = _seven(user)
     handle_basic_commands(user.id, "משימות")
     handle_basic_commands(user.id, "הושלמו")
-    handle_basic_commands(user.id, "משימות חוזרות")
     assert task_ui.get_shown_list(user.id) == [t.id for t in by_pos]
     out = task_service._handle_query_action(user.id, "מה המשימות שלי", {})
     assert out and task_ui.get_shown_list(user.id) == [t.id for t in by_pos]
@@ -126,7 +125,7 @@ def test_receipts_create_complete_delete_partial_failure(user):
     assert "📅 ללא תאריך" in task_ui.render_events(task_ui.events_from_result("create_task", {}, nd))
     rec = at.execute_tool(user, "create_recurring_task", {"description": "ויטמינים", "pattern": "daily", "time": "09:00"})
     assert task_ui.render_events(task_ui.events_from_result("create_recurring_task", {}, rec)).startswith(
-        "🔄 נוצרה משימה חוזרת: *ויטמינים*\nכל יום")
+        "🔄 נוצרה משימה חוזרת: *ויטמינים*\n🔁 כל יום")
 
     tid = r["task_ids"][0]
     long_desc = "ארוך " * 30

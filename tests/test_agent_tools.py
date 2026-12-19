@@ -38,7 +38,7 @@ def user2(app):
 def test_declarations_construct():
     names = {d.name for d in at.TOOL_DECLARATIONS}
     assert at.CONFIRM_TOOLS <= names
-    assert "ask_user_choice" in names and len(names) == len(at.TOOL_DECLARATIONS) == 16
+    assert "ask_user_choice" in names and len(names) == len(at.TOOL_DECLARATIONS) == 17
     assert {"complete_tasks", "delete_tasks", "reschedule_tasks", "show_task_list"} <= names
 
 

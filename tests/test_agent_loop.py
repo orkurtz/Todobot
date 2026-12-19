@@ -101,7 +101,7 @@ def test_tool_call_then_answer_and_working_set(setup):
 
 def test_confirm_flow_and_cancel(setup):
     setup.install([FakeResponse(calls=[("delete_tasks", {"task_ids": [3]})])])
-    reply = agent_service.handle_user_input(setup.user, text="מחק 3")
+    reply = agent_service.handle_user_input(setup.user, text="מחק את הפגישה")
     assert [b["title"] for b in reply["buttons"]] == ["✅ אישור", "❌ ביטול"]
     assert setup.tools.executed == []  # not executed yet
     confirm_id, cancel_id = (b["id"] for b in reply["buttons"])

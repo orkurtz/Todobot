@@ -10,6 +10,7 @@ from typing import List, Literal, Optional
 import pytz
 
 from ..models.database import Task, User
+from . import task_ui
 
 SummarySource = Literal["cron", "on_demand"]
 
@@ -69,7 +70,7 @@ class DailySummaryService:
             for task in overdue_tasks[:5]:
                 due_local = task.due_date.replace(tzinfo=pytz.UTC).astimezone(self.israel_tz)
                 desc = (task.description or "")[:50]
-                summary_parts.append(f"  • {desc} \u200f({due_local.strftime('%d/%m %H:%M')})")
+                summary_parts.append(f"  • {desc} [#{task.id}] \u200f({due_local.strftime('%d/%m %H:%M')})")
             if len(overdue_tasks) > 5:
                 summary_parts.append(f"  ... ועוד {len(overdue_tasks) - 5}")
             summary_parts.append("")
@@ -80,7 +81,7 @@ class DailySummaryService:
             for task in tasks_due_today[:5]:
                 due_local = task.due_date.replace(tzinfo=pytz.UTC).astimezone(self.israel_tz)
                 desc = (task.description or "")[:50]
-                summary_parts.append(f"  • {desc} \u200f({due_local.strftime('%H:%M')})")
+                summary_parts.append(f"  • {desc} [#{task.id}] \u200f({due_local.strftime('%H:%M')})")
             if len(tasks_due_today) > 5:
                 summary_parts.append(f"  ... ועוד {len(tasks_due_today) - 5}")
             summary_parts.append("")
@@ -133,6 +134,9 @@ class DailySummaryService:
             return self._empty_on_demand_message(user)
 
         summary_parts.append("💪 בהצלחה היום!")
+        if has_tasks:  # these lines carry ids, not list positions; a task can be both overdue and due today
+            ids = list(dict.fromkeys(t.id for t in overdue_tasks[:5] + tasks_due_today[:5]))
+            summary_parts.append("\n" + task_ui.write_hint(ids))
         return "\n".join(summary_parts)
 
     def _greeting(self, now_israel: datetime) -> str:

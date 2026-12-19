@@ -1807,16 +1807,7 @@ class TaskService:
         if not pattern_task.is_recurring or pattern_task.status != 'pending':
             return None
         
-        # Check instance limit
-        if pattern_task.recurring_instance_count >= pattern_task.recurring_max_instances:
-            print(f"⚠️ Max instances ({pattern_task.recurring_max_instances}) reached for pattern {pattern_task.id}")
-            return None
-        
-        # Check end date
-        if pattern_task.recurrence_end_date and datetime.utcnow() > pattern_task.recurrence_end_date:
-            print(f"⚠️ Recurrence end date reached for pattern {pattern_task.id}")
-            return None
-        
+        # No instance limit: a series runs until it is stopped or reaches its end date (see recurring.generate_one)
         instance_due_date = pattern_task.due_date
         if not instance_due_date:
             print(f"⚠️ Pattern {pattern_task.id} has no due_date set, skipping generation")
@@ -1890,7 +1881,7 @@ class TaskService:
         db.session.add(instance)
         
         # Update pattern
-        pattern_task.recurring_instance_count = max(0, pattern_task.recurring_instance_count - deleted_count) + 1
+        pattern_task.recurring_instance_count = max(0, (pattern_task.recurring_instance_count or 0) - deleted_count) + 1
         pattern_task.due_date = next_due_date  # Move pattern to the next occurrence
         
         # Sync instance to calendar if enabled and has due_date
@@ -1923,92 +1914,10 @@ class TaskService:
             return existing
     
     def _calculate_next_due_date(self, pattern_task: Task) -> Optional[datetime]:
-        """Calculate the next due date for a recurring pattern"""
-        import json
-        from datetime import timedelta
-        
-        if not pattern_task.due_date:
-            return None
-        
-        # Normalize current due date to Israel timezone for calculations
-        current_due = pattern_task.due_date
-        if current_due.tzinfo:
-            current_due_utc = current_due.astimezone(pytz.UTC)
-        else:
-            current_due_utc = current_due.replace(tzinfo=pytz.UTC)
-        current_due_israel = current_due_utc.astimezone(self.israel_tz)
-        
-        if pattern_task.recurrence_pattern == 'daily':
-            next_due_israel = current_due_israel + timedelta(days=pattern_task.recurrence_interval or 1)
-        
-        elif pattern_task.recurrence_pattern == 'weekly':
-            next_due_israel = current_due_israel + timedelta(weeks=pattern_task.recurrence_interval or 1)
-        
-        elif pattern_task.recurrence_pattern == 'interval':
-            next_due_israel = current_due_israel + timedelta(days=pattern_task.recurrence_interval or 1)
-        
-        elif pattern_task.recurrence_pattern == 'specific_days':
-            # Parse days of week
-            if not pattern_task.recurrence_days_of_week:
-                return None
-            
-            days_list = json.loads(pattern_task.recurrence_days_of_week)
-            day_mapping = {
-                'monday': 0, 'tuesday': 1, 'wednesday': 2, 'thursday': 3,
-                'friday': 4, 'saturday': 5, 'sunday': 6
-            }
-            target_weekdays = [day_mapping[d.lower()] for d in days_list if d.lower() in day_mapping]
-            
-            if not target_weekdays:
-                return None
-            
-            # Find next matching weekday (strictly after current occurrence)
-            search_date = current_due_israel + timedelta(days=1)
-            for _ in range(7):  # Check up to 7 days ahead
-                if search_date.weekday() in target_weekdays:
-                    next_due_israel = search_date.replace(
-                        hour=current_due_israel.hour,
-                        minute=current_due_israel.minute,
-                        second=current_due_israel.second,
-                        microsecond=current_due_israel.microsecond
-                    )
-                    break
-                search_date += timedelta(days=1)
-            else:
-                return None
-        
-        elif pattern_task.recurrence_pattern == 'monthly':
-            if not pattern_task.recurrence_day_of_month:
-                return None
-            
-            # Get next month
-            next_month = current_due_israel.replace(day=1) + timedelta(days=32)
-            next_month = next_month.replace(day=1)  # First day of next month
-            
-            # Try to set to recurrence_day_of_month
-            try:
-                next_due_israel = next_month.replace(day=pattern_task.recurrence_day_of_month)
-            except ValueError:
-                # Day doesn't exist in that month (e.g., Feb 31), use last day of month
-                from calendar import monthrange
-                last_day = monthrange(next_month.year, next_month.month)[1]
-                next_due_israel = next_month.replace(day=last_day)
-            
-            # Preserve time from current_due
-            next_due_israel = next_due_israel.replace(
-                hour=current_due_israel.hour,
-                minute=current_due_israel.minute,
-                second=current_due_israel.second,
-                microsecond=current_due_israel.microsecond
-            )
-        
-        else:
-            return None
-        
-        # Convert back to UTC naive for storage
-        next_due_utc = next_due_israel.astimezone(pytz.UTC)
-        return next_due_utc.replace(tzinfo=None)
-    
+        """The occurrence after the pattern's current one (naive UTC)."""
+        from . import recurring
+        return recurring.after_current(pattern_task)
+
     def _find_recurring_pattern_by_description(self, user_id: int, description: str) -> Optional[Task]:
         """
         Find a recurring pattern by description using fuzzy matching.
@@ -2193,44 +2102,38 @@ class TaskService:
     def _format_recurrence_pattern(self, task: Task) -> str:
         """Format recurrence pattern as Hebrew text"""
         import json
-        
+
         if not task.is_recurring:
             return ""
-        
+
         pattern = task.recurrence_pattern
         interval = task.recurrence_interval or 1
-        
-        if pattern == 'daily':
-            if interval == 1:
+
+        if pattern in ('daily', 'interval'):
+            return {1: "כל יום", 2: "כל יומיים"}.get(interval, f"כל {interval} ימים")
+
+        if pattern in ('weekly', 'specific_days'):
+            names = {'sunday': 'ראשון', 'monday': 'שני', 'tuesday': 'שלישי', 'wednesday': 'רביעי',
+                     'thursday': 'חמישי', 'friday': 'שישי', 'saturday': 'שבת'}
+            try:
+                stored = {str(d).lower() for d in json.loads(task.recurrence_days_of_week or "[]")}
+            except ValueError:
+                stored = set()
+            days = [heb for eng, heb in names.items() if eng in stored]
+            interval = interval if interval <= 4 else 1  # same rule as recurring.next_date
+            every = {1: "כל שבוע", 2: "כל שבועיים"}.get(interval, f"כל {interval} שבועות")
+            if not days:
+                return every
+            if interval == 1 and len(days) == 7:
                 return "כל יום"
-            else:
-                return f"כל {interval} ימים"
-        
-        elif pattern == 'weekly':
-            if interval == 1:
-                return "כל שבוע"
-            else:
-                return f"כל {interval} שבועות"
-        
-        elif pattern == 'specific_days':
-            if task.recurrence_days_of_week:
-                days = json.loads(task.recurrence_days_of_week)
-                day_names_heb = {
-                    'monday': 'שני', 'tuesday': 'שלישי', 'wednesday': 'רביעי',
-                    'thursday': 'חמישי', 'friday': 'שישי', 'saturday': 'שבת', 'sunday': 'ראשון'
-                }
-                hebrew_days = [day_names_heb.get(d.lower(), d) for d in days]
-                return f"כל יום {' ו'.join(hebrew_days)}"
-            return "ימים ספציפיים"
-        
-        elif pattern == 'interval':
-            return f"כל {interval} ימים"
-        
-        elif pattern == 'monthly':
-            if task.recurrence_day_of_month:
-                return f"כל חודש ב-{task.recurrence_day_of_month}"
-            return "כל חודש"
-        
+            if interval == 1 and days == list(names.values())[:5]:
+                return "בימי חול (א׳-ה׳)"
+            joined = days[0] if len(days) == 1 else f"{', '.join(days[:-1])} ו{days[-1]}"
+            return f"כל יום {joined}" if interval == 1 else f"{every} ביום {joined}"
+
+        if pattern == 'monthly':
+            return f"כל חודש ב-{task.recurrence_day_of_month}" if task.recurrence_day_of_month else "כל חודש"
+
         return "חוזר"
 
     def update_recurring_pattern(self, pattern_identifier: Any, user_id: int, task_data: Dict) -> Tuple[bool, str]:

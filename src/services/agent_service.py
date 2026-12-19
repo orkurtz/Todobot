@@ -52,10 +52,10 @@ def _handle_text(user, text_body, whatsapp_message_id):
             save_message(user.id, 'text', sanitized_text, reply["text"], None, whatsapp_message_id)
             return reply
 
-        # Fast path, no AI: "5 וגם 6 הושלמו" / "סיימתי 5, 6 ו-7" completes those list numbers at once
-        numbers = task_ui.parse_fast_complete(sanitized_text)
-        if numbers:
-            reply = task_ui.complete_by_numbers_reply(user, numbers)
+        # Fast path, no AI: "עצור סדרה 2", "5 וגם 6 הושלמו", "מחק 8" (each line has its own verb)
+        from . import recurring
+        reply = recurring.command_reply(user, sanitized_text) or _fast_numbers_reply(user, sanitized_text)
+        if reply:
             save_message(user.id, 'text', sanitized_text, reply["text"], None, whatsapp_message_id)
             return reply
 
@@ -161,6 +161,25 @@ def _handle_text(user, text_body, whatsapp_message_id):
         return {"text": TEXT_ERROR}
 
 
+def _fast_numbers_reply(user, text):
+    """Complete at once; deletions are confirmed. The delete targets are fixed before anything changes."""
+    actions = task_ui.parse_fast_actions(text)
+    if not actions:
+        return None
+    tools, pargs, has = _tools(), None, False
+    if actions["delete"]:
+        pargs, has = tools.prepare_confirm(user, "delete_tasks", {"numbers": actions["delete"]})
+    events = []
+    if actions["complete"]:
+        args = {"numbers": actions["complete"]}
+        events += task_ui.events_from_result("complete_tasks", args, tools.execute_tool(user, "complete_tasks", args))
+    if has:
+        return _confirm_reply(user, "delete_tasks", pargs, task_ui.render_events(events))
+    if pargs:  # only unknown numbers: report them
+        events += task_ui.events_from_result("delete_tasks", pargs, tools.execute_tool(user, "delete_tasks", pargs))
+    return task_ui.build_receipt_reply(user.id, events)
+
+
 def _handle_audio(user, audio_data, mime_type, whatsapp_message_id):
     try:
         from ..app import ai_service, task_service
@@ -262,9 +281,13 @@ SCOPE (strict)
 RULES
 - Only a tool call changes anything. Never write that a task was created, completed, moved or deleted unless you called the tool in THIS turn. Lines marked [system receipt] in the history were written by the system after a real tool call: never write such a line yourself.
 - A bare phrase describing something to do ("לקנות חלב") is a NEW task: call create_task, even if a similar task appeared earlier.
+- Text after "הוסף" / "הוסף משימה" is the new task's text, even when it contains words like "משימות חוזרות", "רשימה", "למחוק" or quotes: it is never a command about existing tasks.
+- create_recurring_task ONLY when the user gives a repeating schedule ("כל יום", "כל שני") or explicitly says "משימה חוזרת". Otherwise create_task.
+- Each line of a message is a separate instruction. A number belongs only to the verb on its own line ("מחק 8" then "9 7 הושלם" = delete 8, complete 9 and 7).
+- Recurring series are listed below with their ids. "1904 היא משימה רגילה, לא חוזרת" -> manage_recurring action=once. Change time, days or name -> update_recurring. Pause, resume, skip -> manage_recurring. Show them -> show_task_list filter=recurring.
 - When the user names a task and nothing found clearly matches, say in one short line that there is no such task. Never offer a menu of unrelated tasks.
 - Never invent task ids or pattern ids. Get ids from find_tasks / list_tasks or from "Recently touched tasks" below.
-- Numbers the user says ("משימה 3", "5 ו-6", "the second one") refer to the "Task list last shown to the user" below. The numbering is frozen: it never changes after completing/deleting/creating. Pass ALL the numbers the user said in `numbers` of ONE call (complete_tasks / delete_tasks / reschedule_tasks); never call per number. A count ("סיימתי 2 משימות") is NOT a list number: ask which ones with ask_user_choice.
+- Numbers the user says ("משימה 3", "5 ו-6", "the second one") refer to the "Task list last shown to the user" below. The numbering is frozen: it never changes after completing/deleting/creating. A number above 100 is the task id shown as [#1904]; pass it in `numbers` too. Pass ALL the numbers the user said in `numbers` of ONE call (complete_tasks / delete_tasks / reschedule_tasks); never call per number. A count ("סיימתי 2 משימות") is NOT a list number: ask which ones with ask_user_choice.
 - To show the user a list call show_task_list. Never write a numbered list yourself.
 - If a request is ambiguous (several matching tasks, unclear target) call ask_user_choice with up to 10 options instead of guessing. Do not ask free-text questions when a choice works: for a yes/no or up to 3 short answers pass options with titles up to 20 characters and no description, they become buttons in the chat.
 - Destructive tools (delete_tasks, bulk_reschedule, stop_recurring) ask the user to confirm automatically; just call them with the right arguments.
@@ -319,6 +342,7 @@ HELP_ROWS = [
     ("📋 מה יש לי היום", "מה יש לי היום?"),
     ("📅 היומן שלי", "מה יש לי ביומן מחר?"),
     ("🔄 משימה חוזרת", "תזכיר לי כל יום ב-9 לקחת ויטמינים"),
+    ("⚙️ ניהול החוזרות", "משימות חוזרות"),
     ("⚠️ משימות באיחור", "דחה את כל המשימות שעברו"),
     ("📊 סטטיסטיקה", "סטטיסטיקה"),
 ]
@@ -377,10 +401,17 @@ def _shown_list_text(user_id) -> str:
         if not t:
             lines.append(f"{n}) (deleted)")
         else:
-            done = " [already done]" if t.status == 'completed' else ""
+            done = " [already done]" if t.status == 'completed' else " [whole recurring series]" if t.is_recurring else ""
             lines.append(f"{n}) #{tid} {t.description[:80]} (due {_due_text(t)} Israel time){done}")
     more = f"\n(+{len(ids) - 20} more not listed)" if len(ids) > 20 else ""
     return "Task list last shown to the user (frozen numbering, pass these numbers in `numbers`):\n" + "\n".join(lines) + more
+
+
+def _series_text(user_id) -> str:
+    from . import recurring
+    lines = [f"#{p.id} {p.description[:80]} ({recurring.schedule_text(p)}{', paused' if p.status == 'paused' else ''})"
+             for p in recurring.series_of(user_id)[:25]]
+    return "Recurring series (pattern ids):\n" + "\n".join(lines) if lines else "Recurring series: none"
 
 
 def _build_system_prompt(user) -> str:
@@ -390,6 +421,7 @@ def _build_system_prompt(user) -> str:
             + f"Current Israel time: {now.strftime('%Y-%m-%d %H:%M')} ({now.strftime('%A')})\n"
             + f"Google Calendar: {calendar}\n"
             + _shown_list_text(user.id) + "\n\n"
+            + _series_text(user.id) + "\n\n"
             + _working_set_text(user.id))
 
 
@@ -398,7 +430,7 @@ RECEIPT_MARK = "[system receipt]"
 # Text in the exact shape of our receipts, or a first-person "I did it"
 _RECEIPT_RE = re.compile(
     r'^[^\w\n]*(?:system receipt\]'
-    r'|(?:נוצרה|נוצרו|הושלמה|הושלמו|נדחתה|נדחו|עודכנה|עודכנו|נמחקה|נמחקו|הסימון בוטל|המשימה החוזרת נעצרה)[^:\n]{0,20}:'
+    r'|(?:נוצרה|נוצרו|הושלמה|הושלמו|נדחתה|נדחו|עודכנה|עודכנו|נמחקה|נמחקו|הסימון בוטל|המשימה החוזרת נעצרה|הושהתה|ממשיכה|דילגתי)[^:\n]{0,20}:'
     r'|(?:יצרתי|הוספתי|סימנתי|השלמתי|מחקתי|דחיתי|הזזתי|עדכנתי|רשמתי|קבעתי)\b)', re.M)
 # "המשימה X נוצרה": may also be a truthful answer about the past, so it is only questioned, never blocked
 _MAYBE_CLAIM_RE = re.compile(
@@ -466,6 +498,18 @@ def _end_turn_reply(user, tools, confirms, choice_args, list_reply, events, text
     return reply
 
 
+def _refusal(user, name, text):
+    """Deterministic check of the model's choice against the user's own words (text messages only)."""
+    from . import agent_tools
+    from ..models.database import Message
+    context = ""
+    if len(text.split()) <= 4:  # maybe a short answer to our question: the schedule can be in the message before
+        last = Message.query.filter_by(user_id=user.id).order_by(Message.id.desc()).first()
+        if last and "?" in (last.ai_response or ""):
+            context = last.content or ""
+    return agent_tools.refuse_reason(name, text, context)
+
+
 def _collect_confirms(user, tools, confirms, events, result_parts, types):
     """Merge several delete_tasks into one confirmation; deletes with no resolvable target just run (-> receipts)."""
     prep = getattr(tools, "prepare_confirm", None)
@@ -479,6 +523,11 @@ def _collect_confirms(user, tools, confirms, events, result_parts, types):
             result = tools.execute_tool(user, name, args)
             events.extend(task_ui.events_from_result(name, args, result))
             result_parts.append(types.Part.from_function_response(name=name, response=result))
+            continue
+        prev = next((a for n, a in out if n == name == "stop_recurring"), None)
+        if prev is not None:  # several series: one question
+            for k in ("pattern_ids", "missing_numbers"):
+                prev[k] = list(dict.fromkeys((prev.get(k) or []) + (pargs.get(k) or [])))
             continue
         if name == "delete_tasks" and merged_at is not None:
             out[merged_at] = (name, tools.merge_confirm_args(out[merged_at][1], pargs))
@@ -581,6 +630,12 @@ def _run_agent(user, text=None, audio=None, wamid=None):
             if call.name == "ask_user_choice":
                 choice_args = choice_args if choice_args is not None else args
                 continue
+            refusal = _refusal(user, call.name, text) if text else None
+            if refusal:
+                print(f"⚠️ agent user={user.id} refused {call.name}: contradicts the message")
+                result_parts.append(types.Part.from_function_response(
+                    name=call.name, response={"ok": False, "error": refusal}))
+                continue
             if call.name in tools.CONFIRM_TOOLS:
                 confirms.append((call.name, args))
                 continue
@@ -633,7 +688,7 @@ def _choice_reply(user_id, original, args) -> dict:
 
 
 # --- interactive routing (called from webhook.handle_button_click) -----------
-INTERACTIVE_PREFIXES = ("confirm:", "cancel:", "choice:", "help:", "task:", "undo:")
+INTERACTIVE_PREFIXES = ("confirm:", "cancel:", "choice:", "help:", "task:", "undo:", "rec:")
 NOT_FOUND_TEXT = "⚠️ לא מצאתי את המשימה"
 
 
@@ -699,7 +754,7 @@ def _task_action(user_id, action, raw_id):
         if task.status == 'completed':
             return {"text": f"ℹ️ כבר הושלמה: *{task_ui._clip(task.description)}*"}
         label = task_ui.iso_label(_iso(task.due_date.replace(tzinfo=pytz.utc).astimezone(task_ui.IL))) if task.due_date else "ללא תאריך"
-        return {"text": f"📋 *{task_ui._clip(task.description)}*\n📅 {label}",
+        return {"text": f"📋 *{task_ui._clip(task.description)}* [#{tid}]\n📅 {label}",
                 "buttons": [{"id": f"task:done:{tid}", "title": "✅ בוצע"},
                             {"id": f"task:hour:{tid}", "title": "⏰ בעוד שעה"},
                             {"id": f"task:tomorrow:{tid}", "title": "📅 למחר"}]}
@@ -758,6 +813,9 @@ def handle_interactive(user_id, button_id):
     if kind == "task":
         action, _, raw_id = rest.partition(":")
         return _task_action(user_id, action, raw_id)
+    if kind == "rec":
+        from . import recurring
+        return recurring.handle_action(user_id, rest)
     if kind == "undo":
         return _undo(user_id, rest)
     if kind == "choice":

@@ -119,8 +119,9 @@ class InputValidator:
         # Remove null bytes
         text = text.replace('\x00', '')
         
-        # Remove excessive whitespace
-        text = re.sub(r'\s+', ' ', text)
+        # Remove excessive whitespace, but keep line breaks: each line can be a separate instruction
+        text = re.sub(r'[^\S\n]+', ' ', text)
+        text = re.sub(r' ?\n\s*', '\n', text)
         
         # Remove control characters except newlines and tabs
         text = ''.join(char for char in text if ord(char) >= 32 or char in '\n\t')

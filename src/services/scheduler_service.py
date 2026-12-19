@@ -148,18 +148,17 @@ class SchedulerService:
             )
             print("Added daily reminder job (7 PM Israel time)")
 
-            # Job 5: Generate recurring task instances at midnight
+            # Job 5: Generate recurring task instances (midnight, and every hour as a safety net)
             self.scheduler.add_job(
-                func=self._generate_recurring_instances_midnight,
+                func=self._generate_recurring_instances,
                 trigger="cron",
-                hour=0,
                 minute=0,
                 id="generate_recurring_instances",
-                name="Generate recurring task instances at midnight",
+                name="Generate recurring task instances",
                 timezone=self.israel_tz,
                 kwargs={'app': app}
             )
-            print("Added midnight recurring task generation job")
+            print("Added recurring task generation job (hourly)")
             
             # Job 6: Sync Google Calendar (Phase 2) - every 1 minutes
             if self.calendar_sync_service:
@@ -331,6 +330,7 @@ class SchedulerService:
         try:
             with app.app_context():
                 from ..models.database import Task, User, db
+                from . import task_ui
                 
                 # Get all active users
                 active_users = User.query.filter(
@@ -372,18 +372,25 @@ class SchedulerService:
                                 if task.due_date:
                                     due_local = task.due_date.replace(tzinfo=pytz.UTC).astimezone(self.israel_tz)
                                     time_str = due_local.strftime('%H:%M')
-                                    message_parts.append(f"🔸 {task.description[:60]} ({time_str})")
+                                    message_parts.append(f"🔸 {task.description[:60]} [#{task.id}] ({time_str})")
                                 else:
-                                    message_parts.append(f"🔸 {task.description[:60]}")
+                                    message_parts.append(f"🔸 {task.description[:60]} [#{task.id}]")
                             
                             if len(tasks_due_today) > 10:
                                 message_parts.append(f"\n... ועוד {len(tasks_due_today) - 10} משימות נוספות")
                             
-                            message_parts.append("\n💪 בואו נסיים אותן!")
+                            message_parts.append("\n💪 בואו נסיים אותן!\n")
+                            message_parts.append(task_ui.write_hint(t.id for t in tasks_due_today))
                             reminder_text = "\n".join(message_parts)
                         else:
                             # No tasks for today - congratulate the user!
-                            reminder_text = "כול הכבוד! 🎉\nאין לך משימות פתוחות כרגע.\n\nתיהנה מהיום! 😊"
+                            still_open = Task.query.filter(Task.user_id == user.id, Task.status == 'pending',
+                                                           Task.is_recurring == False).count()
+                            if still_open:
+                                reminder_text = (f"אין לך עוד משימות להיום 🎉\nמשימות פתוחות ברשימה: {still_open}\n"
+                                                 "כתוב *משימות* כדי לראות אותן.")
+                            else:
+                                reminder_text = "כול הכבוד! 🎉\nאין לך משימות פתוחות כרגע.\n\nתיהנה מהיום! 😊"
                         
                         # Send WhatsApp message
                         result = self.whatsapp_service.send_proactive(user, reminder_text, 'daily_summary', [str(len(tasks_due_today))])
@@ -597,187 +604,23 @@ class SchedulerService:
             print(f"Error getting scheduled jobs: {e}")
             return []
 
-    def _generate_recurring_instances_midnight(self, app):
-        """Generate recurring task instances at midnight"""
+    def _generate_recurring_instances(self, app):
+        """Create today's instances of recurring series. Runs hourly so a restart at midnight loses nothing;
+        a series moves to its next date once generated, so running again does nothing."""
         try:
             with app.app_context():
-                from ..models.database import Task, db
+                from ..services import recurring
                 from ..services.task_service import TaskService
                 from ..services.calendar_service import CalendarService
-                
-                # Use TaskService with calendar_service for calendar sync
-                calendar_service = CalendarService()
-                task_service = TaskService(calendar_service=calendar_service)
-                
-                # Get all active recurring patterns
-                recurring_patterns = Task.query.filter(
-                    Task.is_recurring == True,
-                    Task.status == 'pending'
-                ).all()
-                
-                if len(recurring_patterns) == 0:
-                    print("No active recurring patterns to process")
-                    return
-                
-                print(f"Processing {len(recurring_patterns)} recurring patterns")
-                generated_count = 0
-                
-                for pattern in recurring_patterns:
-                    try:
-                        now_israel = datetime.now(self.israel_tz)
-                        today_date = now_israel.date()
-                        today_weekday = now_israel.weekday()  # 0=Monday, 6=Sunday
-                        today_day_of_month = today_date.day
-                        
-                        should_generate = False
-                        
-                        # Backward compatibility: normalize old patterns on-the-fly if needed
-                        normalized_days_for_check = None
-                        if not pattern.recurrence_days_of_week and pattern.recurrence_pattern != 'monthly':
-                            # Try to normalize based on pattern type
-                            if pattern.recurrence_pattern == 'daily':
-                                # Daily: all days of week
-                                normalized_days_for_check = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
-                            elif pattern.recurrence_pattern == 'weekly' and pattern.due_date:
-                                # Weekly: extract weekday from due_date
-                                if pattern.due_date.tzinfo:
-                                    pattern_due_israel = pattern.due_date.astimezone(self.israel_tz)
-                                else:
-                                    pattern_due_israel = pattern.due_date.replace(tzinfo=pytz.UTC).astimezone(self.israel_tz)
-                                weekday_num = pattern_due_israel.weekday()  # 0=Monday, 6=Sunday
-                                weekday_names = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
-                                normalized_days_for_check = [weekday_names[weekday_num]]
-                            elif pattern.recurrence_pattern == 'interval':
-                                # Interval: all days
-                                normalized_days_for_check = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
-                        
-                        # Check monthly patterns first
-                        if pattern.recurrence_pattern == 'monthly':
-                            if pattern.recurrence_day_of_month:
-                                # Handle edge case: if day doesn't exist (e.g., Feb 31), use last day
-                                if today_day_of_month == pattern.recurrence_day_of_month:
-                                    should_generate = True
-                                elif today_day_of_month > pattern.recurrence_day_of_month:
-                                    # Check if today is last day of month and pattern day is after
-                                    from calendar import monthrange
-                                    last_day = monthrange(today_date.year, today_date.month)[1]
-                                    if today_day_of_month == last_day and pattern.recurrence_day_of_month > last_day:
-                                        should_generate = True
-                        
-                        # Check weekday-based patterns
-                        elif pattern.recurrence_days_of_week or normalized_days_for_check:
-                            import json
-                            # Use normalized days if available (backward compatibility), otherwise use stored days
-                            days_list = normalized_days_for_check if normalized_days_for_check else json.loads(pattern.recurrence_days_of_week)
-                            day_mapping = {
-                                'monday': 0, 'tuesday': 1, 'wednesday': 2, 'thursday': 3,
-                                'friday': 4, 'saturday': 5, 'sunday': 6
-                            }
-                            target_weekdays = [day_mapping[d.lower()] for d in days_list if d.lower() in day_mapping]
-                            
-                            if today_weekday in target_weekdays:
-                                # For interval patterns, also check if enough days passed
-                                if pattern.recurrence_pattern == 'interval':
-                                    # Find last instance
-                                    last_instance = Task.query.filter(
-                                        Task.parent_recurring_id == pattern.id,
-                                        Task.status == 'pending'
-                                    ).order_by(Task.due_date.desc()).first()
-                                    
-                                    if last_instance:
-                                        if last_instance.due_date.tzinfo:
-                                            last_due_israel = last_instance.due_date.astimezone(self.israel_tz)
-                                        else:
-                                            last_due_israel = last_instance.due_date.replace(tzinfo=pytz.UTC).astimezone(self.israel_tz)
-                                        
-                                        days_since_last = (today_date - last_due_israel.date()).days
-                                        if days_since_last >= (pattern.recurrence_interval or 1):
-                                            should_generate = True
-                                    else:
-                                        # No instances yet, check against pattern creation or due_date
-                                        if pattern.due_date:
-                                            if pattern.due_date.tzinfo:
-                                                pattern_due_israel = pattern.due_date.astimezone(self.israel_tz)
-                                            else:
-                                                pattern_due_israel = pattern.due_date.replace(tzinfo=pytz.UTC).astimezone(self.israel_tz)
-                                            
-                                            days_since_pattern = (today_date - pattern_due_israel.date()).days
-                                            if days_since_pattern >= 0 and days_since_pattern % (pattern.recurrence_interval or 1) == 0:
-                                                should_generate = True
-                                else:
-                                    # Daily, weekly, specific_days: weekday match is enough
-                                    should_generate = True
-                        
-                        if should_generate:
-                            # Check for duplicate instance today
-                            day_start_israel = now_israel.replace(hour=0, minute=0, second=0, microsecond=0)
-                            day_end_israel = day_start_israel + timedelta(days=1)
-                            day_start_utc = day_start_israel.astimezone(pytz.UTC).replace(tzinfo=None)
-                            day_end_utc = day_end_israel.astimezone(pytz.UTC).replace(tzinfo=None)
-                            
-                            existing_instance = Task.query.filter(
-                                Task.parent_recurring_id == pattern.id,
-                                Task.due_date >= day_start_utc,
-                                Task.due_date < day_end_utc
-                            ).first()
-                            
-                            if existing_instance:
-                                print(f"⚠️ Instance already exists for pattern {pattern.id} on {today_date}")
-                                continue
-                            
-                            # Create instance for today with pattern's time
-                            if pattern.due_date:
-                                if pattern.due_date.tzinfo:
-                                    pattern_due_israel = pattern.due_date.astimezone(self.israel_tz)
-                                else:
-                                    pattern_due_israel = pattern.due_date.replace(tzinfo=pytz.UTC).astimezone(self.israel_tz)
-                                
-                                instance_due_date = now_israel.replace(
-                                    hour=pattern_due_israel.hour,
-                                    minute=pattern_due_israel.minute,
-                                    second=0,
-                                    microsecond=0
-                                )
-                                instance_due_utc = instance_due_date.astimezone(pytz.UTC).replace(tzinfo=None)
-                                
-                                # Temporarily set pattern.due_date to today for instance generation
-                                original_due_date = pattern.due_date
-                                pattern.due_date = instance_due_utc
-                                
-                                instance = task_service.generate_next_instance(pattern)
-                                
-                                if not instance:
-                                    pattern.due_date = original_due_date
-                                    db.session.rollback()
-                                else:
-                                    generated_count += 1
-                                    print(f"✅ Generated instance for pattern {pattern.id}: {pattern.description[:50]}")
-                            else:
-                                print(f"⚠️ Pattern {pattern.id} has no due_date, cannot generate instance")
-                    
-                    except Exception as pattern_error:
-                        print(f"❌ Error generating instance for pattern {pattern.id}: {pattern_error}")
-                        import traceback
-                        traceback.print_exc()
-                        try:
-                            if db.session.is_active:
-                                db.session.rollback()
-                        except:
-                            pass
-                        continue
-                
-                print(f"✅ Midnight generation completed: {generated_count} instances created")
-                
+
+                made = recurring.generate_due(TaskService(calendar_service=CalendarService()))
+                if made:
+                    print(f"✅ Recurring generation completed: {made} instances created")
         except Exception as e:
-            print(f"❌ Error in midnight recurring generation: {e}")
+            print(f"❌ Error in recurring generation: {e}")
             import traceback
             traceback.print_exc()
-            try:
-                if db.session.is_active:
-                    db.session.rollback()
-            except:
-                pass
-    
+
     def _sync_all_calendars(self, app):
         """
         Sync Google Calendar for all users with calendar enabled (Phase 2).

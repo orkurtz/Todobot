@@ -378,8 +378,7 @@ def process_interactive_message(message, user, whatsapp_service):
 def process_reaction_message(message, user, whatsapp_service):
     """Process emoji reaction to complete tasks"""
     try:
-        from ..app import task_service
-        from ..models.database import Message, Task, db
+        from ..models.database import Message
         
         reaction = message.get('reaction', {})
         emoji = reaction.get('emoji')
@@ -405,17 +404,9 @@ def process_reaction_message(message, user, whatsapp_service):
         
         # Same receipt formatting as every other completion path
         from ..services import agent_tools, task_ui
-        task = Task.query.get(task_id)
         res = agent_tools.execute_tool(user, "complete_tasks", {"task_ids": [task_id]})
         reply = task_ui.build_receipt_reply(user.id, task_ui.events_from_result("complete_tasks", {}, res))
         
-        if res.get("ok") and task and task.parent_recurring_id:
-            pattern = task.get_recurring_pattern()
-            if pattern:
-                reply["text"] += f"\n\n🔄 חוזר: {task_service._format_recurrence_pattern(pattern)}"
-                if pattern.due_date:
-                    next_local = pattern.due_date.replace(tzinfo=pytz.UTC).astimezone(pytz.timezone('Asia/Jerusalem'))
-                    reply["text"] += f"\n📅 המופע הבא: {next_local.strftime('%d/%m %H:%M')}"
         whatsapp_service.send_reply(user.phone_number, reply)
             
     except Exception as e:
@@ -476,7 +467,7 @@ def handle_basic_commands(user_id, text):
 *4 · עדכון, דחייה, מחיקה*
 • "שנה משימה 2 להתקשר לרופא"
 • "דחה משימה 1 למחר" / "העבר משימה 3 בעוד שעתיים"
-• "מחק משימה 3"
+• "מחק משימה 3", או לפי המזהה שברשימה: "מחק 1904"
 
 *5 · דחיית כל המאוחרות ועדכון תאריכים*
 • "דחה משימות שעברו" — כל מה שעבר זמן יעבור לשעה הקרובה
@@ -486,7 +477,8 @@ def handle_basic_commands(user_id, text):
 • "תזכיר לי כל יום ב-9 לקחת ויטמינים"
 • "כל יום שני ורביעי ב-10 להתקשר"
 • "כל שבוע פגישה עם המנהל" · "כל יומיים להשקות צמחים" · "כל ה-15 בחודש להעביר שכירות"
-ניהול: "משימות חוזרות" · "עצור סדרה [מספר]" · "השלם סדרה [מספר]"
+ניהול: כתוב "משימות חוזרות" ובחר מהתפריט: שעה, תדירות, דילוג, השהיה, עצירה
+או בכתב: "עצור סדרה 2" · "השהה סדרה 2" · "המשך סדרה 2" · "דלג על סדרה 2"
 
 *7 · יומן Google*
 • "חבר יומן" · "נתק יומן" · "סטטוס יומן"
@@ -600,7 +592,8 @@ def handle_basic_commands(user_id, text):
         return handle_calendar_settings_command(user_id)
     
     # Phase 2: Show full schedule (tasks + calendar events)
-    elif any(cmd in text_lower for cmd in ['הצג יומן', 'show calendar', 'יומן', 'calendar']):
+    # (whole message only: "מה יש לי ביומן מחר?" or a task that mentions a calendar must reach the agent)
+    elif text_lower in ['הצג יומן', 'הצג את היומן', 'show calendar', 'יומן', 'היומן שלי', 'calendar']:
         return handle_show_calendar_command(user_id)
     
     # Phase 2: Set calendar color
@@ -655,7 +648,7 @@ def handle_task_list_separate(user_id):
         whatsapp_service.send_message(user.phone_number, f"📋 *המשימות שלך ({len(tasks)}):*")
 
         for i, task in enumerate(tasks, 1):
-            msg = f"{i}. {'🔄 ' if task.parent_recurring_id else ''}{task.description}"
+            msg = f"{i}. {'🔄 ' if task.parent_recurring_id else ''}{task.description} [#{task.id}]"
             line = task_ui.list_date_line(task.due_date)
             if line:
                 msg += f"\n\u200f{line}"
@@ -670,7 +663,7 @@ def handle_task_list_separate(user_id):
                     if msg_id:
                         save_task_message_mapping(user_id, msg_id, task.id)
 
-        return "💡 לסיום משימה: הגב 👍 על ההודעה שלה, או כתוב למשל \"5 ו-6 הושלמו\""
+        return "💡 לסיום משימה: הגב 👍 על ההודעה שלה.\n\n" + task_ui.write_hint(range(1, len(tasks) + 1))
 
     except Exception as e:
         print(f"❌ Error: {e}")
@@ -734,29 +727,10 @@ def handle_completed_tasks_command(user_id):
         return "❌ שגיאה בשליפת המשימות שהושלמו. נסה שוב."
 
 def handle_recurring_patterns_command(user_id):
-    """Show active recurring patterns"""
+    """Recurring series as one numbered list + a menu to manage them. Returns a Reply dict."""
     try:
-        from ..app import task_service
-        patterns = task_service.get_recurring_patterns(user_id, active_only=True)
-        
-        if not patterns:
-            return "📋 אין לך משימות חוזרות פעילות"
-        
-        response = f"🔄 *המשימות החוזרות שלך ({len(patterns)}):*\n\n(הזמן בתבנית = המופע הבא)\n\n"
-        for i, pattern in enumerate(patterns, 1):
-            pattern_desc = task_service._format_recurrence_pattern(pattern)
-            response += f"{i}. {pattern.description} - {pattern_desc} [#{pattern.id}]\n"
-            if pattern.due_date:
-                lt = pattern.due_date.replace(tzinfo=pytz.UTC).astimezone(task_service.israel_tz)
-                response += f"   שעה: {lt.strftime('%H:%M')}\n"
-            response += f"   נוצרו {pattern.recurring_instance_count} מופעים\n"
-        
-        response += "\n💡 *לניהול:*"
-        response += "\n• 'עצור סדרה [מספר]' - עצור ומחק עתידיות"
-        response += "\n• 'השלם סדרה [מספר]' - סיים ושמור קיימות"
-        
-        return response
-        
+        from ..services import recurring
+        return recurring.list_reply(user_id)
     except Exception as e:
         print(f"❌ Error: {e}")
         return "❌ שגיאה בשליפת משימות חוזרות"

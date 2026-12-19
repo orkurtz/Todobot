@@ -5,6 +5,7 @@ Dates in/out are ISO 8601 in Israel local time; the DB stores naive UTC.
 """
 import json
 import logging
+import re
 from datetime import datetime, timedelta, date as date_cls
 
 import pytz
@@ -157,7 +158,10 @@ _LIST_TITLES = {"today": "המשימות להיום", "overdue": "משימות �
 
 def show_task_list(user, filter="all", **_):
     """Ends the turn: code renders ONE numbered message and freezes the numbering as the shown list."""
-    from . import task_ui
+    from . import recurring, task_ui
+    if filter == "recurring":
+        return {"ok": True, "reply": recurring.list_reply(user.id),
+                "task_ids": [p.id for p in recurring.series_of(user.id)]}
     if filter == "completed":
         return {"ok": False, "error": "invalid filter"}
     q = _task_query(user, filter)
@@ -216,14 +220,15 @@ def create_recurring_task(user, description, pattern, time="09:00", interval=1, 
         return {"ok": False, "error": "invalid pattern"}
     start = _next_start(time, days if pattern == "specific_days" else None,
                         day_of_month if pattern == "monthly" else None)
-    end = _to_utc_naive(_parse_local(end_date)) if end_date else None
+    end = _to_utc_naive(_parse_local(str(end_date)[:10] + "T23:59")) if end_date else None  # last day included
     task = _task_service().create_recurring_task(
         user_id=user.id, description=str(description), due_date=_to_utc_naive(start),
         recurrence_pattern=pattern, recurrence_interval=int(interval or 1),
         recurrence_days_of_week=days, recurrence_end_date=end,
         recurrence_day_of_month=int(day_of_month) if day_of_month else None)
     ids = [task.id] + [t.id for t in Task.query.filter_by(parent_recurring_id=task.id).all()]
-    return {"ok": True, "pattern_id": task.id, "first_due": _iso(task.due_date), "task_ids": ids,
+    # start, not task.due_date: that one already moved on if the first instance was created just now
+    return {"ok": True, "pattern_id": task.id, "first_due": _iso(_to_utc_naive(start)), "task_ids": ids,
             "description": task.description, "pattern_text": _task_service()._format_recurrence_pattern(task)}
 
 
@@ -275,15 +280,31 @@ def update_task(user, task_id=None, description=None, due=None, number=None, **_
     return _tasks_result([task], task=_task_dict(task))
 
 
-def _batch(user, numbers, task_ids, act, missing_numbers=None):
+def _open_instances(user, ids):
+    """A series id means its open instance when completing or postponing. -> (ids, failed items)"""
+    from . import recurring
+    out, failed = [], []
+    for i in ids:
+        p = _own_task(user, i, recurring=True)
+        inst = recurring.open_instance(p) if p else None
+        if p and not inst:
+            failed.append({"id": p.id, "description": p.description, "due": None, "status": "failed",
+                           "note": "אין כרגע פעם פתוחה של המשימה החוזרת הזו"})
+        elif (inst.id if inst else i) not in out:
+            out.append(inst.id if inst else i)
+    return out, failed
+
+
+def _batch(user, numbers, task_ids, act, missing_numbers=None, instances=False):
     """Resolve every target first, then run act(task) -> (status, detail) per item. Partial success is fine."""
     ids, missing = _targets(user, numbers, task_ids)
+    ids, failed = _open_instances(user, ids) if instances else (ids, [])
     for n in _int_list(missing_numbers):
         if n not in missing:
             missing.append(n)
-    if not ids and not missing:
+    if not ids and not missing and not failed:
         return {"ok": False, "error": "numbers or task_ids required"}
-    items, missing_ids = [], []
+    items, missing_ids = failed, []
     for tid in ids:
         t = _own_task(user, tid)
         if not t:
@@ -307,11 +328,20 @@ def complete_tasks(user, numbers=None, task_ids=None, **_):
             return "already", None
         ok, msg = _task_service().complete_task(t.id, user.id)
         return ("ok", None) if ok else ("failed", msg)
-    return _batch(user, numbers, task_ids, _do_complete)
+    res = _batch(user, numbers, task_ids, _do_complete, instances=True)
+    for it in res.get("items", []):
+        t = db.session.get(Task, it["id"]) if it["status"] == "ok" else None
+        p = t.get_recurring_pattern() if t else None
+        if p and p.status == "pending":
+            it["next"] = _iso(p.due_date)
+    return res
 
 
 def delete_tasks(user, numbers=None, task_ids=None, missing_numbers=None, **_):
     def _do_delete(t):
+        if t.is_recurring:  # a whole series: stop it together with its open instance
+            ok, msg = _task_service().stop_recurring_series(t.id, user.id, delete_instances=True)
+            return ("ok", None) if ok else ("failed", msg)
         ok, msg = _task_service().delete_task(t.id, user.id)
         return ("ok", None) if ok else ("failed", msg)
     return _batch(user, numbers, task_ids, _do_delete, missing_numbers)
@@ -330,7 +360,7 @@ def reschedule_tasks(user, due=None, numbers=None, task_ids=None, **_):
             return "already", None
         ok, msg = _task_service().update_task(t.id, user.id, new_due_date=due_utc)
         return ("ok", None) if ok else ("failed", msg)
-    return _batch(user, numbers, task_ids, _do_reschedule)
+    return _batch(user, numbers, task_ids, _do_reschedule, instances=True)
 
 
 def bulk_reschedule(user, filter, target, **_):
@@ -346,44 +376,62 @@ def bulk_reschedule(user, filter, target, **_):
     return {"ok": True, "message": msg}
 
 
-def stop_recurring(user, pattern_id, delete_instances=False, **_):
-    p = _own_task(user, pattern_id, recurring=True)
-    if not p:
-        return _not_found()
-    ok, msg = _task_service().stop_recurring_series(p.id, user.id, delete_instances=bool(delete_instances))
-    if not ok:
-        return {"ok": False, "error": "stop failed", "detail": msg}
-    return {"ok": True, "stopped": {"id": p.id, "description": p.description}, "task_ids": [p.id]}
+def _series_targets(user, args):
+    """pattern_id / pattern_ids / numbers -> (unique own series, unresolved numbers)."""
+    from . import recurring
+    found, missing = [], _int_list(args.get("missing_numbers"))
+    refs = [("id", i) for i in _int_list(args.get("pattern_ids")) + _int_list(args.get("pattern_id"))]
+    refs += [("n", n) for n in _int_list(args.get("numbers")) + _int_list(args.get("number"))]
+    for kind, v in refs:
+        p = recurring.get(user.id, v) if kind == "id" else recurring.by_number(user.id, v)
+        if p and p not in found:
+            found.append(p)
+        elif not p and v not in missing:
+            missing.append(v)
+    return found, missing
 
 
-def update_recurring(user, pattern_id, description=None, time=None, pattern=None, interval=None,
-                     days_of_week=None, end_date=None, **_):
-    p = _own_task(user, pattern_id, recurring=True)
+def stop_recurring(user, delete_instances=True, **args):
+    ps, missing = _series_targets(user, args)
+    if not ps:
+        return _not_found()
+    items = []
+    for p in ps:
+        it = {"id": p.id, "description": p.description, "due": None}
+        if p.status not in ("pending", "paused"):
+            it["status"] = "already"
+        else:
+            ok, _msg = _task_service().stop_recurring_series(p.id, user.id, delete_instances=bool(delete_instances))
+            it["status"] = "ok" if ok else "failed"
+        items.append(it)
+    return {"ok": any(i["status"] == "ok" for i in items), "items": items, "missing": missing,
+            "missing_ids": [], "task_ids": [i["id"] for i in items]}
+
+
+def update_recurring(user, pattern_id=None, number=None, description=None, time=None, pattern=None, interval=None,
+                     days_of_week=None, day_of_month=None, end_date=None, **_):
+    from . import recurring
+    ps, _missing = _series_targets(user, {"pattern_id": pattern_id, "number": number})
+    p = ps[0] if ps and ps[0].status in recurring.ACTIVE else None
     if not p:
         return _not_found()
-    data = {}
-    if description:
-        data['new_description'] = description
-    if time:
-        hh, mm = (int(x) for x in str(time).split(":")[:2])
-        base = _utc_naive_to_israel(p.due_date) or _now_israel()
-        new = ISRAEL_TZ.localize(datetime(base.year, base.month, base.day, hh, mm))
-        data['due_date'] = new.strftime('%Y-%m-%d %H:%M')
-    if pattern:
-        data['recurrence_pattern'] = pattern
-    if interval is not None:
-        data['recurrence_interval'] = interval
-    if days_of_week:
-        data['recurrence_days_of_week'] = [str(d).lower() for d in days_of_week]
-    if end_date:
-        data['recurrence_end_date'] = str(end_date)[:10]
-    if not data:
+    if not any((description, time, pattern, interval, days_of_week, day_of_month, end_date)):
         return {"ok": False, "error": "nothing to update"}
-    ok, msg = _task_service().update_recurring_pattern(p.id, user.id, data)
-    if not ok:
-        return {"ok": False, "error": "update failed", "detail": msg}
-    db.session.refresh(p)
-    return {"ok": True, "pattern_id": p.id, "description": p.description, "task_ids": [p.id]}
+    recurring.update(p, description=description, time=time, pattern=pattern, interval=interval, days=days_of_week,
+                     day_of_month=day_of_month, end_date=end_date)
+    return {"ok": True, "pattern_id": p.id, "description": p.description, "task_ids": [p.id],
+            "pattern_text": recurring.schedule_text(p), "next_due": _iso(p.due_date)}
+
+
+def manage_recurring(user, action=None, pattern_id=None, number=None, **_):
+    from . import recurring
+    ps, _missing = _series_targets(user, {"pattern_id": pattern_id, "number": number})
+    if not ps or ps[0].status not in recurring.ACTIVE:
+        return _not_found()
+    if action not in ("pause", "resume", "skip", "once"):
+        return {"ok": False, "error": "action must be pause, resume, skip or once"}
+    reply = recurring.manage(ps[0], action)
+    return {"ok": True, "receipt": reply["text"], "buttons": reply.get("buttons"), "task_ids": [ps[0].id]}
 
 
 def _fetch_events(user, start_local, end_local):
@@ -469,13 +517,32 @@ def ask_user_choice(user, **_):
     return {"ok": True, "ui": "list"}
 
 
+# ---------------------------------------------------------------- guards against a misread request
+# Any sign of a schedule, or of the user asking for a repeating task
+_REPEAT_RE = re.compile(
+    r"כו?ל\s+(?:ה|ב)?[-־]?(?:\d|יום|יומ|ימי|שבוע|חודש|שנה|שעה|בוקר|ערב|לילה|צהריים|פעם|סוף|ראשון|שני|שלישי|רביעי|חמישי"
+    r"|שישי|שבת|[א-ו][׳'])|מי?די\s|יומי|שבועי|חודשי|פעם ב|פעמיי?ם ב|בימי|ימי\s|ימים\s"
+    r"|(?:משימה|תזכורת|סדרה)\s+(?:חוזרת|קבועה)|ל(?:חוזרת|קבועה)|every|each|daily|weekly|monthly|recurring", re.I)
+_ADD_RE = re.compile(r"^\W*(?:הוסף|הוסיפי|תוסיף|תוסיפי|להוסיף|צור|תיצור|תזכיר|תזכירי|משימה חדשה|add)\b", re.I)
+_REMOVE_RE = re.compile(r"מחק|מחוק|עצור|עצרי|הפסק|תפסיק|בטל|הסר|תסיר|delete|stop|cancel", re.I)
+
+
+def refuse_reason(name, text, context=""):
+    """Why this call contradicts what the user wrote (told to the model, never to the user), or None."""
+    if name == "create_recurring_task" and not _REPEAT_RE.search(f"{context}\n{text}"):
+        return "The user gave no repeating schedule, so this is a ONE-TIME task: call create_task instead."
+    if name in ("delete_tasks", "stop_recurring") and _ADD_RE.search(text) and not _REMOVE_RE.search(text):
+        return "The user asked to ADD a task; nothing should be deleted or stopped. Call create_task with their text."
+    return None
+
+
 # ---------------------------------------------------------------- dispatch
 _TOOLS = {
     "find_tasks": find_tasks, "list_tasks": list_tasks, "create_task": create_task,
     "create_recurring_task": create_recurring_task, "update_task": update_task,
     "complete_tasks": complete_tasks, "delete_tasks": delete_tasks, "reschedule_tasks": reschedule_tasks,
     "show_task_list": show_task_list, "bulk_reschedule": bulk_reschedule,
-    "stop_recurring": stop_recurring, "update_recurring": update_recurring,
+    "stop_recurring": stop_recurring, "update_recurring": update_recurring, "manage_recurring": manage_recurring,
     "get_schedule": get_schedule, "find_free_slots": find_free_slots, "get_stats": get_stats,
     "ask_user_choice": ask_user_choice,
 }
@@ -497,9 +564,16 @@ def execute_tool(user, name: str, args: dict) -> dict:
 
 
 def prepare_confirm(user, name, args):
-    """Called when a confirmation is created. For delete_tasks, numbers are resolved NOW into task_ids, so a list
-    displayed in between cannot change the target. Returns (args, has_targets); no targets -> nothing to confirm."""
+    """Called when a confirmation is created. Numbers are resolved NOW into ids, so a list displayed in between
+    cannot change the target. Returns (args, has_targets); no targets -> nothing to confirm."""
     args = dict(args or {})
+    if name == "stop_recurring":
+        ps, missing = _series_targets(user, args)
+        ps = [p for p in ps if p.status in ("pending", "paused")]
+        if not ps:
+            return args, False
+        return {"pattern_ids": [p.id for p in ps], "missing_numbers": missing,
+                "delete_instances": args.get("delete_instances", True)}, True
     if name != "delete_tasks":
         return args, True
     ids, missing = _targets(user, args.get("numbers"), args.get("task_ids"))
@@ -529,7 +603,11 @@ def describe_action(name: str, args: dict, user) -> str:
                 return "למחוק את המשימות?"
             from . import task_ui
             head = "🗑️ למחוק את המשימה?" if len(tasks) == 1 else f"🗑️ למחוק {len(tasks)} משימות?"
-            lines = [head] + [f"• *{task_ui._clip(t.description)}*" for t in tasks]
+            lines = [head]
+            for t in tasks:
+                note = (" (🔄 כל הסדרה)" if t.is_recurring
+                        else " (🔄 רק הפעם הזו, הסדרה ממשיכה)" if t.parent_recurring_id else "")
+                lines.append(f"• *{task_ui._clip(t.description)}*{note}")
             miss = _int_list(args.get("missing_numbers"))
             if miss:
                 lines.append("⚠️ לא מצאתי משימה מספר " + ", ".join(str(n) for n in miss) + " ברשימה")
@@ -537,9 +615,13 @@ def describe_action(name: str, args: dict, user) -> str:
         if name == "complete_tasks":
             return f"✅ לסמן {len(_int_list(args.get('task_ids')))} משימות כבוצעו?"
         if name == "stop_recurring":
-            t = _own_task(user, args.get("pattern_id"), recurring=True)
-            extra = " ולמחוק גם את המופעים הקרובים" if args.get("delete_instances") else ""
-            return f"להפסיק את המשימה החוזרת '{t.description}'{extra}?" if t else "להפסיק את המשימה החוזרת?"
+            from . import recurring, task_ui
+            ps, _missing = _series_targets(user, args)
+            head = "🛑 לעצור את המשימה החוזרת?" if len(ps) == 1 else f"🛑 לעצור {len(ps)} משימות חוזרות?"
+            lines = [head] + [f"• *{task_ui._clip(p.description)}* ({recurring.schedule_text(p)})" for p in ps]
+            if args.get("delete_instances", True) and any(recurring.open_instance(p) for p in ps):
+                lines.append("גם הפעם הפתוחה תימחק מהרשימה.")
+            return "\n".join(lines)
         if name == "bulk_reschedule":
             what = "המשימות שעבר זמנן" if args.get("filter") == "overdue" else "המשימות ללא תאריך"
             target = "לשעה הקרובה" if args.get("target") == "next_hour" else f"ל-{args.get('target')}"
@@ -580,11 +662,11 @@ TOOL_DECLARATIONS = [
                          "reminder_minutes_before": _s(_INT, "Remind this many minutes before due")}, ["description"])),
     types.FunctionDeclaration(
         name="create_recurring_task",
-        description="Create a recurring task series.",
+        description="Create a recurring task series. ONLY when the user gives a repeating schedule (every day, every Monday, monthly...) or explicitly asks for a recurring task. Words like 'משימות חוזרות' inside the task's own text do not count.",
         parameters=_obj({"description": _s(_STR),
                          "pattern": _s(_STR, "daily, weekly, specific_days, interval or monthly"),
                          "time": _s(_STR, "HH:MM local time"),
-                         "interval": _s(_INT, "Every N days (pattern=interval)"),
+                         "interval": _s(_INT, "Every N days (pattern=interval) or every N weeks (weekly / specific_days). Default 1"),
                          "days_of_week": _s("ARRAY", "English lowercase day names, e.g. monday", items=_s(_STR)),
                          "day_of_month": _s(_INT, "1-31, for monthly"),
                          "end_date": _s(_STR, "ISO date when the series ends")}, ["description", "pattern", "time"])),
@@ -612,22 +694,32 @@ TOOL_DECLARATIONS = [
     types.FunctionDeclaration(
         name="show_task_list",
         description="Show the user their numbered task list. Ends the turn; the code renders the list. Never write a numbered list yourself.",
-        parameters=_obj({"filter": _s(_STR, "today, overdue, upcoming, no_date or all")}, ["filter"])),
+        parameters=_obj({"filter": _s(_STR, "today, overdue, upcoming, no_date, all, or recurring for the list of recurring series")}, ["filter"])),
     types.FunctionDeclaration(
         name="bulk_reschedule",
         description="Move all overdue or dateless tasks to the next full hour. Requires user confirmation.",
         parameters=_obj({"filter": _s(_STR, "overdue or no_date"),
                          "target": _s(_STR, "next_hour")}, ["filter", "target"])),
     types.FunctionDeclaration(
-        name="stop_recurring", description="Stop a recurring series. Requires user confirmation.",
-        parameters=_obj({"pattern_id": _s(_INT), "delete_instances": _s(_BOOL, "Also delete pending instances")},
-                        ["pattern_id"])),
+        name="stop_recurring",
+        description="Stop one or more recurring series in ONE call. Requires user confirmation (asked automatically).",
+        parameters=_obj({"pattern_ids": _s("ARRAY", "Series ids", items=_s(_INT)),
+                         "numbers": _s("ARRAY", _NUMBERS, items=_s(_INT)),
+                         "delete_instances": _s(_BOOL, "Default true: the open occurrence is removed too")})),
+    types.FunctionDeclaration(
+        name="manage_recurring",
+        description="Pause or resume a recurring series, skip only its next occurrence, or turn it into one ordinary (non-recurring) task.",
+        parameters=_obj({"action": _s(_STR, "pause, resume, skip or once (= make it a regular one-time task)"),
+                         "pattern_id": _s(_INT), "number": _s(_INT, "Position in the list last shown to the user")},
+                        ["action"])),
     types.FunctionDeclaration(
         name="update_recurring",
         description="Update a recurring series (description, time of day, pattern, interval, days, end date).",
-        parameters=_obj({"pattern_id": _s(_INT), "description": _s(_STR), "time": _s(_STR, "HH:MM"),
-                         "pattern": _s(_STR), "interval": _s(_INT),
-                         "days_of_week": _s("ARRAY", items=_s(_STR)), "end_date": _s(_STR)}, ["pattern_id"])),
+        parameters=_obj({"pattern_id": _s(_INT), "number": _s(_INT, "Position in the list last shown to the user"),
+                         "description": _s(_STR), "time": _s(_STR, "HH:MM"),
+                         "pattern": _s(_STR, "daily, weekly, specific_days, interval or monthly"), "interval": _s(_INT),
+                         "days_of_week": _s("ARRAY", items=_s(_STR)), "day_of_month": _s(_INT),
+                         "end_date": _s(_STR, "ISO date")})),
     types.FunctionDeclaration(
         name="get_schedule",
         description="Tasks and calendar events between two times.",
